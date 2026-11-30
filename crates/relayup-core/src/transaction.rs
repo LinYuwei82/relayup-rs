@@ -1,0 +1,517 @@
+use crate::error::{Error, ErrorCode, Result};
+use crate::failpoint;
+use crate::fsutil;
+use crate::hash::{sha256_entity, sha256_file};
+use crate::health::{
+    ExpectedHealth, HealthServer, HealthStatus, ENV_BUILD, ENV_ENDPOINT, ENV_NONCE, ENV_UPDATE_ID,
+};
+use crate::journal::{self, Journal, JournalState};
+use crate::manifest::{InstallMode, Manifest};
+use crate::policy::ApplyPolicy;
+use crate::process;
+use crate::signature::Keyring;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub struct Transaction {
+    pub journal: Journal,
+    pub policy: ApplyPolicy,
+    pub handoff_path: PathBuf,
+    pub root: PathBuf,
+    pub new_path: PathBuf,
+    pub old_path: PathBuf,
+    pub rejected_path: PathBuf,
+    pub journal_path: PathBuf,
+}
+
+/// Executes or resumes one update transaction. Returns the terminal (or
+/// `rollback_pending`) journal state.
+pub fn apply_journal(handoff_path: &Path, policy: &ApplyPolicy) -> Result<Journal> {
+    let handoff = journal::read(handoff_path)?;
+    let mut transaction = Transaction::open(handoff_path, handoff, policy)?;
+    transaction.verify_binding()?;
+    if transaction.journal.state.is_terminal() {
+        return Ok(transaction.journal);
+    }
+    transaction.run()?;
+    Ok(transaction.journal)
+}
+
+pub fn recover(handoff_path: &Path, policy: &ApplyPolicy) -> Result<Journal> {
+    apply_journal(handoff_path, policy)
+}
+
+impl Transaction {
+    fn open(handoff_path: &Path, mut journal: Journal, policy: &ApplyPolicy) -> Result<Self> {
+        policy.validate()?;
+        journal.validate_identity()?;
+        if journal.product != policy.product {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                format!(
+                    "journal product {} does not match policy product {}",
+                    journal.product, policy.product
+                ),
+            ));
+        }
+        let root = policy.transaction_root(&journal.update_id);
+        let journal_dir = root.join("journal");
+        fs::create_dir_all(&journal_dir)?;
+        let journal_path = journal_dir.join("journal.json");
+        if let Some(mirrored) = journal::read_optional(&journal_path)? {
+            if mirrored.update_id != journal.update_id {
+                return Err(Error::new(
+                    ErrorCode::InvalidJournal,
+                    "journal",
+                    "transaction journal belongs to a different update",
+                ));
+            }
+            if mirrored.revision >= journal.revision {
+                journal = mirrored;
+            }
+        }
+        Ok(Self {
+            journal,
+            policy: policy.clone(),
+            handoff_path: handoff_path.to_path_buf(),
+            new_path: root.join("new"),
+            old_path: root.join("old"),
+            rejected_path: root.join("rejected"),
+            root,
+            journal_path,
+        })
+    }
+
+    fn verify_binding(&self) -> Result<()> {
+        let keyring = Keyring::from_specs(&self.policy.manifest_public_keys)?;
+        let manifest = Manifest::parse(self.journal.manifest_raw.as_bytes())?;
+        manifest.validate()?;
+        let declared = if self.journal.manifest_key_id.is_empty() {
+            manifest.signature_key_id()
+        } else {
+            Some(self.journal.manifest_key_id.as_str())
+        };
+        keyring.verify_manifest(
+            self.journal.manifest_raw.as_bytes(),
+            &self.journal.manifest_signature,
+            declared,
+        )?;
+
+        let expected_id = journal::derive_update_id(
+            &self.journal.product,
+            self.journal.manifest_raw.as_bytes(),
+            &self.journal.manifest_signature,
+        );
+        if expected_id != self.journal.update_id {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                "journal update_id does not match its manifest binding",
+            ));
+        }
+        if manifest.product != self.journal.product
+            || manifest.version != self.journal.to_version
+            || manifest.build != self.journal.to_build
+            || manifest.artifact.sha256 != self.journal.artifact_sha256
+            || manifest.artifact.install_mode != self.journal.install_mode
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                "journal does not match the signed manifest",
+            ));
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<()> {
+        loop {
+            match self.journal.state {
+                JournalState::Prepared | JournalState::Materializing => self.materialize()?,
+                JournalState::Ready => self.swap()?,
+                JournalState::Applying => self.recover_applying()?,
+                JournalState::Applied => {
+                    self.health()?;
+                    return Ok(());
+                }
+                JournalState::HealthWait => {
+                    self.resume_health()?;
+                    return Ok(());
+                }
+                JournalState::HealthPassed => {
+                    self.commit()?;
+                    return Ok(());
+                }
+                JournalState::RollbackPending => {
+                    self.rollback(None)?;
+                    return Ok(());
+                }
+                JournalState::Committed | JournalState::RolledBack => return Ok(()),
+            }
+        }
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        self.journal.revision = self.journal.revision.saturating_add(1);
+        journal::write(&self.journal, &self.journal_path)?;
+        journal::write(&self.journal, &self.handoff_path)?;
+        Ok(())
+    }
+
+    fn transition(&mut self, state: JournalState) -> Result<()> {
+        if self.journal.state != state {
+            self.journal.state = state;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    fn materialize(&mut self) -> Result<()> {
+        self.transition(JournalState::Materializing)?;
+        fsutil::remove_any(&self.new_path)?;
+        let payload = self.policy.staging_payload(&self.journal.update_id);
+        if !payload.exists() {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "materialize",
+                format!("staged payload {} is missing", payload.display()),
+            ));
+        }
+        fs::create_dir_all(&self.root)?;
+
+        match self.journal.install_mode {
+            InstallMode::Tree => {
+                fsutil::copy_tree_limited(
+                    &payload,
+                    &self.new_path,
+                    self.policy.max_payload_bytes,
+                    self.policy.max_payload_files,
+                )?;
+                let actual = sha256_entity(&self.new_path, true)?;
+                if actual != self.journal.artifact_sha256 {
+                    let _ = fsutil::remove_any(&self.new_path);
+                    return Err(Error::new(
+                        ErrorCode::HashMismatch,
+                        "materialize",
+                        format!(
+                            "materialized tree hash mismatch: expected {}, got {}",
+                            self.journal.artifact_sha256, actual
+                        ),
+                    ));
+                }
+            }
+            InstallMode::File => {
+                let copied = fsutil::copy_file_limited(
+                    &payload,
+                    &self.new_path,
+                    self.policy.max_payload_bytes,
+                )?;
+                if copied != self.journal.artifact_size {
+                    let _ = fsutil::remove_any(&self.new_path);
+                    return Err(Error::new(
+                        ErrorCode::HashMismatch,
+                        "materialize",
+                        format!(
+                            "materialized file size mismatch: expected {}, got {}",
+                            self.journal.artifact_size, copied
+                        ),
+                    ));
+                }
+                let actual = sha256_file(&self.new_path)?;
+                if actual != self.journal.artifact_sha256 {
+                    let _ = fsutil::remove_any(&self.new_path);
+                    return Err(Error::new(
+                        ErrorCode::HashMismatch,
+                        "materialize",
+                        format!(
+                            "materialized file hash mismatch: expected {}, got {}",
+                            self.journal.artifact_sha256, actual
+                        ),
+                    ));
+                }
+            }
+        }
+        self.transition(JournalState::Ready)
+    }
+
+    fn swap(&mut self) -> Result<()> {
+        self.transition(JournalState::Applying)?;
+        let install = self.policy.install_entity(self.journal.install_mode);
+
+        // A leftover `old` means a previous attempt stopped between renames.
+        if self.old_path.exists() {
+            fsutil::remove_any(&self.rejected_path)?;
+            fs::rename(&self.old_path, &self.rejected_path)?;
+        }
+
+        if install.exists() {
+            if let Some(parent) = install.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(&install, &self.old_path).map_err(|error| {
+                Error::new(
+                    ErrorCode::FileLocked,
+                    "apply",
+                    format!("failed to move install entity to old: {error}"),
+                )
+                .with_sys_error(error.raw_os_error().unwrap_or(0))
+            })?;
+        }
+        failpoint::hit("after_install_to_old");
+
+        if !self.new_path.exists() {
+            self.restore_old_after_failed_swap()?;
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "apply",
+                "materialized payload is missing before swap",
+            ));
+        }
+        if let Err(error) = fs::rename(&self.new_path, &install) {
+            self.restore_old_after_failed_swap()?;
+            return Err(Error::new(
+                ErrorCode::FileLocked,
+                "apply",
+                format!("failed to move new entity into place: {error}"),
+            )
+            .with_sys_error(error.raw_os_error().unwrap_or(0)));
+        }
+        failpoint::hit("after_new_to_install");
+        self.transition(JournalState::Applied)
+    }
+
+    fn restore_old_after_failed_swap(&mut self) -> Result<()> {
+        let install = self.policy.install_entity(self.journal.install_mode);
+        if !install.exists() && self.old_path.exists() {
+            fs::rename(&self.old_path, &install)?;
+            self.transition(JournalState::RolledBack)?;
+            return Ok(());
+        }
+        self.transition(JournalState::RollbackPending)
+    }
+
+    fn recover_applying(&mut self) -> Result<()> {
+        self.journal.recovery_count = self.journal.recovery_count.saturating_add(1);
+        let install = self.policy.install_entity(self.journal.install_mode);
+        let install_hash = if install.exists() {
+            Some(sha256_entity(
+                &install,
+                self.journal.install_mode == InstallMode::Tree,
+            )?)
+        } else {
+            None
+        };
+
+        if install_hash.as_deref() == Some(self.journal.artifact_sha256.as_str()) {
+            self.transition(JournalState::Applied)?;
+            return Ok(());
+        }
+        if self.old_path.exists() {
+            self.rollback_inner()?;
+            self.transition(JournalState::RolledBack)?;
+            return Ok(());
+        }
+        if self.new_path.exists() && !install.exists() {
+            fs::rename(&self.new_path, &install)?;
+            self.transition(JournalState::Applied)?;
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "recover",
+            "cannot recover transaction: no consistent install entity",
+        ))
+    }
+
+    fn health(&mut self) -> Result<()> {
+        self.transition(JournalState::HealthWait)?;
+        let relaunch = self.policy.relaunch_path();
+        if !relaunch.exists() {
+            self.rollback(None)?;
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "health",
+                format!("relaunch executable {} is missing", relaunch.display()),
+            ));
+        }
+
+        let server = match HealthServer::bind(&self.journal.update_id) {
+            Ok(server) => server,
+            Err(error) => {
+                self.rollback(None)?;
+                return Err(error);
+            }
+        };
+        let endpoint = server.endpoint();
+
+        let mut command = Command::new(&relaunch);
+        command
+            .args(&self.policy.relaunch_args)
+            .current_dir(&self.policy.install_root)
+            .env(ENV_ENDPOINT, &endpoint)
+            .env(ENV_UPDATE_ID, &self.journal.update_id)
+            .env(ENV_NONCE, &self.journal.health_nonce)
+            .env(ENV_BUILD, self.journal.to_build.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                self.rollback(None)?;
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "health",
+                    format!("failed to relaunch {}: {error}", relaunch.display()),
+                ));
+            }
+        };
+
+        self.journal.child_pid = child.id() as u64;
+        self.journal.child_start_id = process::start_id(child.id());
+        self.persist()?;
+
+        let expected = ExpectedHealth {
+            update_id: self.journal.update_id.clone(),
+            nonce: self.journal.health_nonce.clone(),
+            build: self.journal.to_build,
+            pid: child.id(),
+        };
+        let deadline = Instant::now() + self.policy.health_timeout;
+
+        loop {
+            match server.try_accept(&expected) {
+                Ok(Some(pending)) => match pending.report.status {
+                    HealthStatus::Ready => {
+                        self.journal.health_passed = true;
+                        self.transition(JournalState::HealthPassed)?;
+                        failpoint::hit("after_health_passed");
+                        pending.ack(true, "ready")?;
+                        self.commit()?;
+                        return Ok(());
+                    }
+                    HealthStatus::Failure => {
+                        let reason = pending.report.reason.clone();
+                        let _ = pending.ack(false, &reason);
+                        self.rollback(Some(&mut child))?;
+                        return Ok(());
+                    }
+                },
+                Ok(None) => {}
+                Err(_) => {
+                    // Invalid or unreadable report: never treat it as ready.
+                    self.rollback(Some(&mut child))?;
+                    return Ok(());
+                }
+            }
+
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.rollback(None)?;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(Error::new(
+                        ErrorCode::Internal,
+                        "health",
+                        format!("failed to poll child process: {error}"),
+                    ));
+                }
+            }
+
+            if Instant::now() >= deadline {
+                self.rollback(Some(&mut child))?;
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn resume_health(&mut self) -> Result<()> {
+        if self.journal.health_passed {
+            return self.commit();
+        }
+        if self.journal.child_pid != 0 && process::is_alive(self.journal.child_pid as u32) {
+            let _ = process::wait_for_exit(self.journal.child_pid as u32, self.policy.health_grace);
+        }
+        if self.journal.child_pid != 0 && process::is_alive(self.journal.child_pid as u32) {
+            self.transition(JournalState::RollbackPending)?;
+            return Err(Error::new(
+                ErrorCode::FileLocked,
+                "recover",
+                "new process is still alive; rollback is pending",
+            )
+            .retryable());
+        }
+        self.rollback(None)
+    }
+
+    fn rollback(&mut self, child: Option<&mut Child>) -> Result<()> {
+        self.transition(JournalState::RollbackPending)?;
+        if let Some(child) = child {
+            if child.try_wait()?.is_none() {
+                let deadline = Instant::now() + self.policy.health_grace;
+                while Instant::now() < deadline {
+                    if child.try_wait()?.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if child.try_wait()?.is_none() {
+                    return Err(Error::new(
+                        ErrorCode::FileLocked,
+                        "rollback",
+                        "new process is still alive; rollback is pending",
+                    )
+                    .retryable());
+                }
+            }
+        }
+        self.rollback_inner()?;
+        self.transition(JournalState::RolledBack)
+    }
+
+    fn rollback_inner(&mut self) -> Result<()> {
+        let install = self.policy.install_entity(self.journal.install_mode);
+        if install.exists() {
+            fsutil::remove_any(&self.rejected_path)?;
+            fs::rename(&install, &self.rejected_path).map_err(|error| {
+                Error::new(
+                    ErrorCode::FileLocked,
+                    "rollback",
+                    format!("failed to move new entity aside: {error}"),
+                )
+                .with_sys_error(error.raw_os_error().unwrap_or(0))
+            })?;
+        }
+        if !self.old_path.exists() {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "rollback",
+                "old entity is missing; cannot restore the previous version",
+            ));
+        }
+        fs::rename(&self.old_path, &install).map_err(|error| {
+            Error::new(
+                ErrorCode::FileLocked,
+                "rollback",
+                format!("failed to restore old entity: {error}"),
+            )
+            .with_sys_error(error.raw_os_error().unwrap_or(0))
+        })?;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        self.transition(JournalState::Committed)?;
+        if self.policy.keep_backups == 0 {
+            let _ = fsutil::remove_any(&self.old_path);
+            let _ = fsutil::remove_any(&self.rejected_path);
+        }
+        Ok(())
+    }
+}

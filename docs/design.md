@@ -1,0 +1,346 @@
+# relayup-rs 设计说明（v0.1 骨架）
+
+`relayup-rs` 是纯 Rust 的桌面应用自动更新框架，架构与对外语义参照 C++23 的 `relayup`。
+首个里程碑只做两件事：
+
+1. 本文档：模块划分、清单与签名、journal 状态机、helper 进程模型、平台范围、测试策略。
+2. 可构建的 Cargo workspace 与 CLI 最小闭环：`keygen → sign → check → stage → handoff → 替换并重启 → 健康上报/超时回滚`。
+    传输层只实现本地 `file://` feed（目录 feed），HTTP 只保留 trait 与占位实现。
+
+约束：
+
+- 纯 Rust，不引入 C++ 依赖，不逐行翻译 C++ 代码；按 Rust 习惯组织模块。
+- 不发布 crates.io（所有 crate `publish = false`）。
+- workspace 根目录为 `relayup-rs`，本地构建目录放在 workspace 之外（`.cargo/config.toml` 指定 `../.relayup-rs-target`），测试临时目录使用系统 temp。
+- 远端仓库为 Gitee / GitHub 公开仓库，名字同为 `relayup-rs`；首次提交后再推送。
+- 对外语义（清单字段、Ed25519 签名方式、journal 状态名、错误码、helper 进程模型）与 relayup 对齐，便于对照与将来互通。
+
+---
+
+## 1. 总体架构
+
+```text
+                     ┌──────────────────────────────┐
+                     │          宿主应用             │
+                     │  relayup-core::UpdateManager  │
+                     │  check → stage → handoff      │
+                     └──────────────┬───────────────┘
+                                    │ 写交接 journal
+                                    │ 拉起独立更新器后退出
+                                    ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ relayup-updater（独立进程）                                       │
+│ 复核 journal + 签名清单 → 物化到安装卷 → 同卷 rename 换入          │
+│ → 拉起新应用 → 健康握手 / 超时 → commit 或 rollback               │
+└──────────────┬──────────────────────────────────────────────────┘
+               │ 事务目录 <install_root>.parent/.relayup-rs-<product>-<update_id>/
+               │   new/  old/  rejected/  journal/journal.json
+               ▼
+        安装目录（tree 或单文件）
+```
+
+与 relayup 一致的核心约束：
+
+- **不覆盖正在运行的程序**：替换动作全部在独立更新器进程完成，宿主在交接后立即退出。
+- **更新器重新校验**：不信任宿主传来的路径、哈希或命令行；只从可信策略和签名清单取授权。
+- **持久化事务**：每一步状态写入 journal，进程被杀后可以恢复。
+- **健康握手**：新应用真正可用后报告 ready；超时、提前退出、显式 failure 都回滚。
+- **失败走返回值**：Rust 使用 `Result<T, Error>`，错误码与 relayup 同名。
+
+---
+
+## 2. 模块划分与职责（对照 relayup）
+
+| relayup | relayup-rs | 本期 | 职责与取舍 |
+| --- | --- | --- | --- |
+| `update_manager` | `relayup-core::manager` | **要** | 宿主侧门面：`check → stage → handoff`。保持 `Idle/Checking/UpToDate/Available/Staging/Verifying/Staged/HandingOff/Exited/Failed` 语义。 |
+| `journal` | `relayup-core::journal` | **要** | 交接 journal 与事务 journal，`update_id` 派生、原子写、`revision` 镜像、状态名与 relayup 一致。 |
+| `transaction` / `applier` | `relayup-core::transaction` + `policy` | **要** | 物化到安装卷、同卷换入、回滚、崩溃恢复。`ApplyPolicy` 是唯一可信安装策略。 |
+| `health` | `relayup-core::health` | **要（Unix 优先）** | ready/failure 认证 IPC；macOS/Linux 用 Unix domain socket；Windows named pipe 留到 Windows 里程碑。 |
+| `provider` | `relayup-core::provider` | **要（File）** | `UpdateProvider` trait；本期 `FileProvider`；`HttpProvider` 只占位返回 `Unsupported`。 |
+| `helper_protocol` | 设计保留，暂不实现 | **不要（本期）** | 特权 helper 需要 OS 服务、签名校验和提权交互；本地 feed 闭环不需要。进程模型见第 6 节，接口将来与 relayup helper protocol 2 对齐。 |
+| `delta` / `binary_delta` | 仅清单字段占位 | **不要（本期）** | 先稳定全量更新与回滚；清单保留 `artifact.deltas` 字段，解析后回退全量 `artifact.url`。 |
+| `archive` | 不实现 | **不要（本期）** | 本期 payload 是目录或单文件；`archive=true` 明确返回 `Unsupported`，避免半成品解包。 |
+| installer UI / `webview_ui` | 不实现 | **不要（本期）** | UI 属于宿主关注点；框架只暴露状态与事件。 |
+| `bootstrap` | 不实现独立 bootstrapper | **不要（本期）** | 骨架由 updater 自己监督；updater 崩溃由 `relayup recover`/下次启动恢复。稳定 bootstrapper 留到后续。 |
+| `self_update` | 不实现 | **不要（本期）** | 更新器自更新不应早于主更新稳定；接口以后再对齐。 |
+| `auto_check` | 不实现 | **不要（本期）** | 定时/jitter 属于宿主调度，后续以可选模块提供。 |
+| `lock` | `relayup-core::lock` | **要（最小）** | `fs2` 排他锁，保证同一 work root 只有一个 updater。 |
+| `process` | `relayup-core::process` | **要（最小）** | 脱离父进程启动、PID 存活检查；start-id 在生产实现中用于防 PID 复用。 |
+| `platform_info` | 最小实现 | **部分** | 只做版本比较与架构过滤；最低系统版本本期不强制。 |
+| `platform_signature` | 不实现 | **不要（本期）** | macOS codesign/公证、Windows Authenticode 留到发布里程碑；本期信任锚是清单 Ed25519 + 产物 SHA-256。 |
+| `sha256` / `mini_json` | `hash` / `serde_json` | **要** | 目录树哈希、文件哈希、SHA-256 hex；JSON 用 serde，不做自定义极简 JSON。 |
+| C ABI / Rust bindings | 不实现 C ABI | **不要** | 本项目本身是 Rust 库与 CLI；将来如需 FFI 再包一层。 |
+
+### 2.1 crate 划分
+
+```text
+crates/relayup-core/  库：manifest / signature / provider / journal / transaction / health / manager
+crates/relayup-cli/   CLI 三个 bin：
+  relayup             发布端 keygen/sign/verify + 宿主端 check/update/recover/status
+  relayup-updater     独立更新器（apply / recover）
+  relayup-demo-app    健康上报演示程序（ready / failure / timeout / none）
+```
+
+---
+
+## 3. 清单格式与 Ed25519 签名
+
+### 3.1 清单示例
+
+```json
+{
+  "schema": 1,
+  "product": "demo",
+  "version": "2.0.0",
+  "build": 2,
+  "channel": "stable",
+  "rollout": 100,
+  "minimum_os": "12.0",
+  "architectures": ["arm64", "x86_64"],
+  "release_notes": "修复崩溃并提升启动速度",
+  "release_notes_url": "https://example.com/notes/2.0.0",
+  "key_id": "release-2026-b",
+  "signature_url": "manifest.sig",
+  "artifact": {
+    "url": "payload",
+    "size": 0,
+    "sha256": "<目录树哈希或文件哈希>",
+    "install_mode": "tree",
+    "mirrors": []
+  }
+}
+```
+
+字段与 relayup 对齐：
+
+- `version` + `build`：版本比较以 `build` 为主，`version` 用于展示/语义比较。
+- `channel`：空表示对所有渠道可见；非空必须与宿主渠道一致。
+- `rollout`：0–100；按 `sha256(device_id|version|build)` 稳定分桶，未命中视为无更新。
+- `minimum_os` / `architectures`：本期只执行架构过滤，最低系统版本保留字段、后续实现。
+- `release_notes` / `release_notes_url`：透传给宿主。
+- `key_id`：选择可信公钥的提示，不是信任来源。
+- `signature_url` / `signature`：detached 签名文件或内嵌签名；二者都有时优先内嵌。
+- `artifact.url`：`file` provider 下是 feed 根目录内的安全相对路径。
+- `artifact.sha256`：文件模式是文件 SHA-256；tree 模式是目录树哈希（见 3.4）。
+- `artifact.install_mode`：`tree`（默认）或 `file`。
+- `artifact.mirrors` / `expanded_size` / `deltas`：本期解析但忽略；`archive=true` 返回 `Unsupported`。
+
+### 3.2 签名方案
+
+- 算法：Ed25519（`ed25519-dalek`）。
+- 签名对象：**清单文件的完整原始字节**，不做 JSON 规范化；签完不得再改一个空格或换行。
+- 签名编码：base64（64 字节签名）。签名文件建议一行，读取时 trim 前后空白，上限 8 KiB。
+- 公钥：32 字节，base64；私钥文件为 32 字节 seed 的 base64（`<out>.secret`），权限在 Unix 上设为 0600。
+- `key_id`：默认 `SHA-256(32 字节公钥)` 的前 32 个十六进制字符，也可用可读别名。
+- 可信公钥规格：`id=base64`、`base64`，`!id=base64` 表示已吊销。重复 `id` 直接拒绝。
+- 验签策略与 relayup 一致：
+  1. 清单声明 `key_id`：只接受同 id 且未吊销的密钥；未知或吊销直接拒绝。
+  2. 未声明 `key_id`：按顺序尝试所有未吊销密钥，任一通过即接受。
+  3. 全部吊销：拒绝，不退化为“无签名可用”。
+- 公钥必须内置在宿主/更新器中，**绝不从清单或网络动态获取**。
+
+### 3.3 校验顺序（fail closed）
+
+1. 清单字节大小上限（8 MiB）、JSON 可解析、`schema == 1`。
+2. 字段校验：product 非空、version 非空、build、rollout 0–100、sha256 64 位小写 hex、artifact url 安全相对路径。
+3. 验签（原始字节 + 签名 + key_id）。
+4. product / 版本 / 防降级 / 渠道 / 灰度 / 架构过滤。
+5. stage 后重新计算 size 与 SHA-256。
+6. 写 journal 时绑定清单原始字节、签名和实际命中的 key id。
+7. 更新器再次验签并核对 journal 的 `update_id`、版本、build、产物哈希；任何不一致拒绝执行。
+
+### 3.4 目录树哈希
+
+tree 模式对 payload 目录做确定性哈希：
+
+```text
+按相对路径字节序排序；
+目录： "D\0<relative-path>\0"
+文件： "F\0<relative-path>\0<size>\0<sha256-hex>\0"
+根目录本身不参与；符号链接、设备文件直接拒绝。
+```
+
+相对路径统一使用 `/` 分隔。feed payload、staging payload、事务 `new/`、安装目录四处使用同一函数，哈希一致才允许换入或提交。
+
+---
+
+## 4. journal 状态机与回滚语义
+
+### 4.1 两种 journal
+
+- **交接 journal**：`<work_root>/journal-<update_id>.json`，宿主写，更新器读。
+- **事务 journal**：`<install_root>.parent/.relayup-rs-<product>-<update_id>/journal/journal.json`，更新器写。
+- 两者互为镜像，每次状态变更 `revision += 1`；打开事务时采用 `revision` 较新的实体。
+
+`update_id`（与 relayup 同构）：
+
+```text
+SHA256("relayup-rs/update-id/v1"
+       || u64_be(len(product)) || product
+       || u64_be(len(manifest_raw)) || manifest_raw
+       || u64_be(len(signature)) || signature)
+```
+
+journal 只描述已签名更新和恢复状态，**不保存** `install_root`、staging/backup 路径或启动参数；这些来自可信 `ApplyPolicy`。因此篡改 journal 路径不能扩大写权限。
+
+### 4.2 状态
+
+```text
+prepared → materializing → ready → applying → applied
+         → health_wait → health_passed → committed
+
+applied / health_wait / health_passed 失败
+         → rollback_pending → rolled_back
+```
+
+| state | 含义 | 再次进入 |
+| --- | --- | --- |
+| `prepared` | 交接已建立，尚未物化 | 校验身份后开始物化 |
+| `materializing` | 正在复制 payload 到安装卷 `new` | 删除不完整 `new`，重新复制并复核哈希 |
+| `ready` | `new` 完整且哈希通过 | 执行同卷换入 |
+| `applying` | 正在备份/换入 | 根据 `install/new/old/rejected` 实体与哈希恢复 |
+| `applied` | 新实体已就位 | 进入健康握手 |
+| `health_wait` | 已记录子进程身份，等待 ready/failure | 子进程存活则等待；提前退出/超时回滚 |
+| `health_passed` | ready 已验证且已持久化 | 直接提交（ack 丢失也不会误回滚） |
+| `commit` | 新版本健康且提交完成 | 幂等 |
+| `rollback_pending` | 需要恢复旧版，可能被存活进程阻塞 | 可重复恢复；不强杀业务进程 |
+| `rolled_back` | 旧版已恢复 | 终态 |
+
+### 4.3 换入与回滚不变量
+
+- `work_root` 与安装根可以跨文件系统；payload 先物化到安装卷事务 `new/` 并复核哈希，之后所有换入/回滚都是同卷 rename。
+- 目录换入：`install → old`，然后 `new → install`。
+- 单文件换入：同一顺序，目标为 `install_root/relaunch_exe`，`old`/`new` 是对应文件。
+- 回滚不先删除安装根：先把当前新实体改名为 `rejected`，再把 `old` rename 回原位；第二步失败时旧版仍在事务目录，可再次恢复。
+- `ready` 之前任何失败都不能留下半成品；`new` 只能来自 staging 的完整复核拷贝。
+- 健康通过后，**先持久化 `health_passed`，再回 ack**；ack 丢失时恢复直接提交。
+- 恢复只依据事务实体与已验证状态，不信任路径字符串。
+- 无法安全恢复（业务进程仍占用安装目录）时保持 `rollback_pending`，返回可重试错误，不强杀业务应用。
+
+### 4.4 崩溃恢复矩阵（`applying` / `rollback_pending`）
+
+| 现场 | 动作 |
+| --- | --- |
+| 安装根哈希 == 目标哈希 | 视为 `applied`，继续健康握手/提交 |
+| 安装根缺失，`old` 存在 | `old → install`，进入 `rolled_back` |
+| 安装根存在且哈希 != 目标，`old` 存在 | `install → rejected`，`old → install`，`rolled_back` |
+| 安装根缺失，`old` 缺失，`new` 存在 | `new → install`，视为 `applied`，继续健康 |
+| 安装根缺失，`old`/`new` 都缺失 | 不可恢复，返回 `InvalidJournal`，保留现场 |
+
+`relayup recover --journal <path>` 从当前状态继续；`relayup-updater` 启动时也会先走同一恢复逻辑。
+
+---
+
+## 5. 提权 helper 的进程模型（设计保留，本期不实现）
+
+与 relayup helper protocol 2 对齐：
+
+```text
+宿主/更新器            特权 helper
+  │  请求：Journal + payload_path 引用
+  ├──────────────────────────────►│
+  │                               │ 1. 校验客户端身份（macOS code signing / Windows Authenticode / Linux SO_PEERCRED）
+  │                               │ 2. 从受保护配置构造 ApplyPolicy（product/install_root/relaunch_exe/公钥）
+  │                               │ 3. 把 payload 复制到特权事务目录，再验签/哈希
+  │                               │ 4. 执行事务换入、健康握手、提交或回滚
+  │                               │ 5. 以登录用户身份重启应用
+  │◄──────────────────────────────┤
+```
+
+要点：
+
+- helper 不接受请求中的任意执行路径；`install_root`、`relaunch_exe`、公钥全部来自 root/Administrator 所有的 `HelperConfig`。
+- 请求只携带更新实体（journal）和 payload 引用；helper 复制到自己的事务目录后重新校验，避免用户可写 staging 直接 rename 到系统目录。
+- 平台形态：
+  - macOS：XPC Mach service + LaunchDaemon，root 运行，按登录用户 uid/gid 重启。
+  - Windows：嵌入 `requireAdministrator` manifest 的一次性安装器，`ShellExecuteEx(runas)` 触发 UAC，`CreateProcessWithTokenW` 以桌面用户重启。
+  - Linux：systemd 常驻 + Unix socket，`SO_PEERCRED` 校验客户端 uid。
+- 本期不实现的原因：本地 feed 闭环不需要提权；helper 的信任边界依赖代码签名与服务安装脚本，属于后续里程碑。宿主仍可直接以当前用户运行 updater。
+
+---
+
+## 6. 平台范围
+
+| 平台 | 本期 | 说明 |
+| --- | --- | --- |
+| macOS | **实测** | 目录事务替换、Unix socket 健康握手、同卷 rename；开发机验证。 |
+| Linux | **可构建/可测试** | 同一套 POSIX 代码；未在本期实测。 |
+| Windows | **设计就绪，实现后续** | 目录/文件同卷 rename 语义可用；健康 IPC 需要 named pipe，本期返回 `Unsupported`；Authenticode 后续。 |
+| 其他 | 不支持 | 明确返回 `Unsupported`。 |
+
+Windows 的额外约束（后续实现时遵守）：
+
+- 运行中的 exe 不能覆盖但通常可以改名；换入仍采用 `install → old`、`new → install`，任何一步失败都保留可恢复实体。
+- 更新器放在 `%LOCALAPPDATA%\<Vendor>\<Product>\updater\<version>\`，不放进安装目录。
+- 宿主若把 updater 放进 “退出即杀” 的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job。
+- 文件被占用时进入 `rollback_pending`，下次恢复重试，不强杀业务应用。
+
+---
+
+## 7. 测试策略
+
+### 7.1 分层
+
+1. **单元测试**（`relayup-core`）
+   - 清单解析/字段校验/`archive` 拒绝/不安全 URL 拒绝。
+   - Ed25519 签名往返、篡改拒绝、key id 选择、吊销、重复 id。
+   - 目录树哈希确定性、符号链接拒绝。
+   - `update_id` 派生、journal 序列化/原子写、版本比较、防降级、灰度分桶。
+2. **集成测试**（temp 目录）
+   - staging 复制 + 哈希复核。
+   - transaction 物化/换入/回滚/恢复矩阵。
+   - 健康握手：ready、failure、错误 nonce、提前退出、超时。
+3. **端到端测试**（`relayup-cli/tests/e2e.rs`，使用真实三个 bin）
+   - 生成密钥 → 写清单 → 签名 → 本地 feed → `relayup update --wait`。
+   - 成功更新：新版本文件就位，journal `committed`。
+   - 健康失败真回滚：新应用报告 failure 后退出，安装目录恢复旧版本，journal `rolled_back`。
+   - 超时回滚：新应用不报告并延迟退出，updater 超时后在宽限期内等待退出并回滚。
+   - 崩溃恢复：`RELAYUP_FAILPOINT` 让 updater 在换入中途 abort，`relayup recover` 后安装目录处于旧版或新版之一，绝不缺失。
+
+### 7.2 “健康检查失败要真回滚”怎么验证
+
+1. feed 中放新版本 payload，relaunch 参数带 `--health-mode failure`。
+2. `relayup update --wait` 拉起 updater；updater 完成换入后启动新应用。
+3. 新应用通过 Unix socket 发送 `status=failure` 并退出；updater 记录 `rollback_pending`。
+4. 断言：
+   - 安装目录的 `version.txt` 仍是旧版本；
+   - 安装目录哈希等于旧版本树哈希；
+   - journal 最终为 `rolled_back`；
+   - 事务目录存在 `rejected/`（新实体）与 `old/` 的诊断现场。
+5. 超时路径用 `--health-mode timeout --sleep-ms 1500`，健康超时 500 ms；updater 不能立即强杀，而是在宽限期内等子进程退出后回滚。
+
+### 7.3 “替换必须原子”怎么在 Windows 上验证
+
+本期在 macOS 用同一套 failpoint + 恢复逻辑验证；Windows 落地时执行同一矩阵：
+
+1. **failpoint 注入**：在 `after_install_to_old`、`after_new_to_install`、`after_health_passed` 等位置 `abort()`，每个用例结束后运行 `relayup recover`。
+2. **不变量断言**：
+   - 任意时刻安装根要么是完整旧版、要么是完整新版，不能为空或半棵树；
+   - `old/new/rejected` 至少保留一份可恢复实体；
+   - 恢复后安装根哈希必须等于其中之一的树哈希；
+   - journal 最终只能是 `committed` 或 `rolled_back`。
+3. **文件占用测试**：用 `CreateFileW` 以不共享写的方式打开 `relaunch_exe`，触发换入失败，断言进入 `rollback_pending` 且旧版仍在；关闭句柄后 `recover` 成功。
+4. **同卷验证**：事务目录必须在安装根同卷（同 `VolumeId`）；跨卷 payload 只出现在 staging → `new` 的物化阶段。
+5. **真实崩溃**：除 failpoint 外，在 Windows CI 上用 Job Object/`TerminateProcess` 杀 updater，再恢复；用 `handle.exe` 或 `GetFinalPathNameByHandleW` 辅助确认没有半替换的句柄。
+6. **原子性观测**：测试代码在换入前后轮询安装根；允许看到“旧版”或“新版”，不允许看到“不存在”或“混合”。
+
+macOS 本期实际执行的是第 1、2、6 条（failpoint + 恢复 + 哈希断言）。
+
+### 7.4 构建与运行
+
+```bash
+cd relayup-rs
+cargo build            # target 目录由 .cargo/config.toml 放到 workspace 外
+cargo test             # 单元 + 集成 + e2e（macOS 本机）
+```
+
+---
+
+## 8. 里程碑
+
+- **M0（本期）**：workspace、本地 file feed、Ed25519、全量 tree/file 事务、健康握手、回滚、崩溃恢复、CLI、文档、macOS e2e。
+- **M1**：HTTP provider（HTTPS、多 CDN、续传）、自动检查。
+- **M2**：archive（受控解包 + `expanded_size`）、文件级/二进制增量。
+- **M3**：三平台特权 helper、平台签名/公证、bootstrapper、更新器自更新。
+- **M4**：安装器 UI 事件、灰度/渠道运营能力、C ABI/其他语言绑定。

@@ -1,0 +1,307 @@
+use crate::error::{Error, ErrorCode, Result};
+use crate::fsutil::safe_relative_path;
+use crate::hash::is_lower_sha256_hex;
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub const MANIFEST_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMode {
+    #[default]
+    Tree,
+    File,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Artifact {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub install_mode: InstallMode,
+    #[serde(default)]
+    pub archive: bool,
+    #[serde(default)]
+    pub expanded_size: Option<u64>,
+    /// Parsed for forward compatibility. The skeleton always falls back to the
+    /// full artifact and never applies deltas.
+    #[serde(default)]
+    pub deltas: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    pub product: String,
+    pub version: String,
+    pub build: u64,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default = "default_rollout", deserialize_with = "deserialize_rollout")]
+    pub rollout: u16,
+    #[serde(default, alias = "minimum_system_version")]
+    pub minimum_os: Option<String>,
+    #[serde(default, alias = "supported_architectures")]
+    pub architectures: Vec<String>,
+    #[serde(default, alias = "notes")]
+    pub release_notes: String,
+    #[serde(default)]
+    pub release_notes_url: String,
+    #[serde(default)]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    pub signature_url: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    pub artifact: Artifact,
+}
+
+fn default_schema() -> u32 {
+    MANIFEST_SCHEMA
+}
+
+fn default_rollout() -> u16 {
+    100
+}
+
+fn deserialize_rollout<'de, D>(deserializer: D) -> std::result::Result<u16, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error as DeError;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let number = match &value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::Object(map) => map.get("percentage").and_then(serde_json::Value::as_u64),
+        _ => None,
+    }
+    .ok_or_else(|| D::Error::custom("rollout must be 0-100 or {\"percentage\": 0-100}"))?;
+    u16::try_from(number).map_err(|_| D::Error::custom("rollout is out of range"))
+}
+
+impl Manifest {
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        serde_json::from_slice(raw).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                format!("invalid manifest JSON: {error}"),
+            )
+        })
+    }
+
+    pub fn signature_key_id(&self) -> Option<&str> {
+        self.key_id.as_deref().filter(|value| !value.is_empty())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != MANIFEST_SCHEMA {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                format!(
+                    "unsupported manifest schema {} (expected {})",
+                    self.schema, MANIFEST_SCHEMA
+                ),
+            ));
+        }
+        if self.product.trim().is_empty() || self.product.len() > 128 {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "product must be 1-128 characters",
+            ));
+        }
+        if self.version.trim().is_empty() || self.version.len() > 64 {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "version must be 1-64 characters",
+            ));
+        }
+        if self.rollout > 100 {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "rollout must be between 0 and 100",
+            ));
+        }
+        if self.channel.len() > 64 {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "channel is too long",
+            ));
+        }
+        if self.architectures.len() > 32 {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "too many architecture entries",
+            ));
+        }
+        if let Some(key_id) = &self.key_id {
+            if key_id.len() > 128 {
+                return Err(Error::new(
+                    ErrorCode::InvalidManifest,
+                    "manifest",
+                    "key_id is too long",
+                ));
+            }
+        }
+        if self.release_notes.len() > 1024 * 1024 {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "release notes exceed 1 MiB",
+            ));
+        }
+        if let Some(url) = &self.signature_url {
+            if !url.is_empty() {
+                safe_relative_path(url).map_err(|_| {
+                    Error::new(
+                        ErrorCode::InvalidManifest,
+                        "manifest",
+                        format!("unsafe signature_url: {url}"),
+                    )
+                })?;
+            }
+        }
+        let has_inline = self
+            .signature
+            .as_deref()
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        let has_url = self
+            .signature_url
+            .as_deref()
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        if !has_inline && !has_url {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "manifest must declare signature or signature_url",
+            ));
+        }
+        if self.artifact.archive {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "manifest",
+                "archive payloads are not implemented in the skeleton",
+            ));
+        }
+        if !is_lower_sha256_hex(&self.artifact.sha256) {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                "artifact.sha256 must be 64 lowercase hex characters",
+            ));
+        }
+        if self.artifact.url.trim().is_empty() {
+            if self.artifact.deltas.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidManifest,
+                    "manifest",
+                    "artifact.url is required when no deltas are provided",
+                ));
+            }
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "manifest",
+                "delta-only manifests are not implemented in the skeleton",
+            ));
+        }
+        safe_relative_path(&self.artifact.url).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                format!("unsafe artifact url: {}", self.artifact.url),
+            )
+        })?;
+        for mirror in &self.artifact.mirrors {
+            safe_relative_path(mirror).map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidManifest,
+                    "manifest",
+                    format!("unsafe artifact mirror: {mirror}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "product": "demo",
+            "version": "2.0.0",
+            "build": 2,
+            "signature_url": "manifest.sig",
+            "artifact": {
+                "url": "payload",
+                "size": 0,
+                "sha256": "a".repeat(64),
+                "install_mode": "tree"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parses_and_validates_sample() {
+        let manifest = Manifest::parse(&sample()).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.artifact.install_mode, InstallMode::Tree);
+        assert_eq!(manifest.rollout, 100);
+    }
+
+    #[test]
+    fn accepts_object_rollout() {
+        let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
+        value["rollout"] = serde_json::json!({ "percentage": 25 });
+        let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(manifest.rollout, 25);
+    }
+
+    #[test]
+    fn rejects_archive_and_unsafe_url() {
+        let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
+        value["artifact"]["archive"] = serde_json::json!(true);
+        let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            manifest.validate().unwrap_err().code,
+            ErrorCode::Unsupported
+        );
+
+        let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
+        value["artifact"]["url"] = serde_json::json!("../../etc/passwd");
+        let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            manifest.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn rejects_missing_signature_declaration() {
+        let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
+        value.as_object_mut().unwrap().remove("signature_url");
+        let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            manifest.validate().unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
+    }
+}

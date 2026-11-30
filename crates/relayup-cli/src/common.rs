@@ -1,0 +1,145 @@
+use clap::Args;
+use relayup_core::error::{Error, ErrorCode, Result};
+use relayup_core::journal::{self, Journal, JournalState};
+use relayup_core::manifest::Manifest;
+use relayup_core::policy::ApplyPolicy;
+use relayup_core::provider::file::FileProvider;
+use relayup_core::provider::StageLimits;
+use relayup_core::signature::Keyring;
+use relayup_core::UpdateManager;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Args, Clone, Debug)]
+pub struct TrustArgs {
+    #[arg(long)]
+    pub product: String,
+    #[arg(long)]
+    pub work_root: PathBuf,
+    #[arg(long = "public-key", required = true)]
+    pub public_keys: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct PolicyArgs {
+    #[arg(long)]
+    pub product: String,
+    #[arg(long)]
+    pub install_root: PathBuf,
+    #[arg(long)]
+    pub work_root: PathBuf,
+    #[arg(long)]
+    pub relaunch_exe: String,
+    #[arg(long = "relaunch-arg", allow_hyphen_values = true)]
+    pub relaunch_args: Vec<String>,
+    #[arg(long = "public-key", required = true)]
+    pub public_keys: Vec<String>,
+    #[arg(long, default_value_t = 30_000)]
+    pub health_timeout_ms: u64,
+    #[arg(long, default_value_t = 5_000)]
+    pub health_grace_ms: u64,
+    #[arg(long, default_value_t = 1)]
+    pub keep_backups: u32,
+    #[arg(long, default_value = "8589934592")]
+    pub max_payload_bytes: u64,
+    #[arg(long, default_value_t = 100_000)]
+    pub max_payload_files: u64,
+}
+
+impl PolicyArgs {
+    pub fn to_policy(&self) -> Result<ApplyPolicy> {
+        let policy = ApplyPolicy {
+            product: self.product.clone(),
+            install_root: self.install_root.clone(),
+            work_root: self.work_root.clone(),
+            relaunch_exe: self.relaunch_exe.clone(),
+            relaunch_args: self.relaunch_args.clone(),
+            manifest_public_keys: self.public_keys.clone(),
+            health_timeout: Duration::from_millis(self.health_timeout_ms),
+            health_grace: Duration::from_millis(self.health_grace_ms),
+            keep_backups: self.keep_backups,
+            max_payload_bytes: self.max_payload_bytes,
+            max_payload_files: self.max_payload_files,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct FeedArgs {
+    #[arg(long)]
+    pub feed: PathBuf,
+    #[arg(long)]
+    pub current_version: String,
+    #[arg(long)]
+    pub current_build: u64,
+    #[arg(long, default_value = "stable")]
+    pub channel: String,
+    #[arg(long)]
+    pub device_id: Option<String>,
+}
+
+pub fn build_manager(trust: &TrustArgs, feed: &FeedArgs) -> Result<UpdateManager> {
+    let provider = FileProvider::new(&feed.feed)?;
+    let keyring = Keyring::from_specs(&trust.public_keys)?;
+    UpdateManager::new(
+        &trust.product,
+        &feed.channel,
+        &trust.work_root,
+        Box::new(provider),
+        keyring,
+        feed.device_id.clone(),
+    )
+}
+
+pub fn stage_limits(policy: &ApplyPolicy) -> StageLimits {
+    StageLimits {
+        max_bytes: policy.max_payload_bytes,
+        max_files: policy.max_payload_files,
+    }
+}
+
+pub fn manifest_json(manifest: &Manifest, update_id: &str, key_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "available": true,
+        "product": manifest.product,
+        "version": manifest.version,
+        "build": manifest.build,
+        "channel": manifest.channel,
+        "release_notes": manifest.release_notes,
+        "release_notes_url": manifest.release_notes_url,
+        "update_id": update_id,
+        "key_id": key_id,
+        "artifact_sha256": manifest.artifact.sha256,
+        "install_mode": manifest.artifact.install_mode,
+    })
+}
+
+pub fn wait_for_terminal_journal(path: &Path, timeout: Duration) -> Result<Journal> {
+    let deadline = Instant::now() + timeout;
+    let mut last_state = JournalState::Prepared;
+    loop {
+        match journal::read(path) {
+            Ok(journal) => {
+                last_state = journal.state;
+                if journal.state.is_terminal() {
+                    return Ok(journal);
+                }
+            }
+            Err(error) if error.code == ErrorCode::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "wait",
+                format!(
+                    "journal did not reach a terminal state (last: {})",
+                    last_state.as_str()
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

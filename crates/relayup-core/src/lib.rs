@@ -1,0 +1,24 @@
+pub mod error;
+pub mod failpoint;
+pub mod fsutil;
+pub mod hash;
+pub mod health;
+pub mod journal;
+pub mod lock;
+pub mod manager;
+pub mod manifest;
+pub mod policy;
+pub mod process;
+pub mod provider;
+pub mod signature;
+pub mod state;
+pub mod transaction;
+pub mod version;
+
+pub use error::{Error, ErrorCode, Result};
+pub use journal::{Journal, JournalState};
+pub use manager::{CheckResult, CheckedUpdate, HandoffReceipt, StagedUpdate, UpdateManager};
+pub use manifest::{Artifact, InstallMode, Manifest};
+pub use policy::ApplyPolicy;
+pub use signature::{KeyPair, Keyring};
+pub use transaction::{apply_journal, recover};

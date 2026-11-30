@@ -1,0 +1,13 @@
+# Build output (also redirected outside the workspace by .cargo/config.toml)
+/target/
+/.relayup-rs-target/
+
+# Local release material must never enter the public repository
+keys/
+feed/
+work/
+*.secret
+*.public
+
+# Test / editor noise
+.DS_Store

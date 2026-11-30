@@ -1,0 +1,282 @@
+use crate::error::{Error, ErrorCode, Result};
+use crate::journal::{self, Journal};
+use crate::manifest::Manifest;
+use crate::policy::ApplyPolicy;
+use crate::process::{self, SpawnOptions};
+use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
+use crate::signature::Keyring;
+use crate::state;
+use crate::version;
+use std::path::{Path, PathBuf};
+
+pub struct UpdateManager {
+    provider: Box<dyn UpdateProvider>,
+    keyring: Keyring,
+    work_root: PathBuf,
+    product: String,
+    channel: String,
+    device_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckedUpdate {
+    pub bundle: ManifestBundle,
+    pub update_id: String,
+    pub key_id: String,
+    pub current_version: String,
+    pub current_build: u64,
+}
+
+pub struct CheckResult {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub checked: Option<CheckedUpdate>,
+}
+
+pub struct StagedUpdate {
+    pub checked: CheckedUpdate,
+    pub staging_root: PathBuf,
+    pub payload: PathBuf,
+}
+
+pub struct HandoffReceipt {
+    pub journal_path: PathBuf,
+    pub updater_pid: u32,
+    pub update_id: String,
+}
+
+impl UpdateManager {
+    pub fn new(
+        product: impl Into<String>,
+        channel: impl Into<String>,
+        work_root: impl Into<PathBuf>,
+        provider: Box<dyn UpdateProvider>,
+        keyring: Keyring,
+        device_id: Option<String>,
+    ) -> Result<Self> {
+        let work_root = work_root.into();
+        std::fs::create_dir_all(&work_root)?;
+        Ok(Self {
+            provider,
+            keyring,
+            work_root,
+            product: product.into(),
+            channel: channel.into(),
+            device_id,
+        })
+    }
+
+    pub fn product(&self) -> &str {
+        &self.product
+    }
+
+    pub fn check(&self, current_version: &str, current_build: u64) -> Result<CheckResult> {
+        let bundle = self.provider.fetch_manifest()?;
+        bundle.manifest.validate()?;
+        let key_id = self.keyring.verify_manifest(
+            &bundle.raw,
+            &bundle.signature,
+            bundle.manifest.signature_key_id(),
+        )?;
+
+        if bundle.manifest.product != self.product {
+            return Ok(CheckResult {
+                available: false,
+                reason: Some(format!(
+                    "manifest product {} does not match {}",
+                    bundle.manifest.product, self.product
+                )),
+                checked: None,
+            });
+        }
+
+        let mut state = state::load_or_init(&self.work_root, self.device_id.clone())?;
+        if bundle.manifest.build < state.highest_build {
+            return Err(Error::new(
+                ErrorCode::DowngradeRejected,
+                "check",
+                format!(
+                    "candidate build {} is lower than the highest seen build {}",
+                    bundle.manifest.build, state.highest_build
+                ),
+            ));
+        }
+        if !version::is_newer(
+            &bundle.manifest.version,
+            bundle.manifest.build,
+            current_version,
+            current_build,
+        ) {
+            return Ok(CheckResult {
+                available: false,
+                reason: Some("already up to date".to_string()),
+                checked: None,
+            });
+        }
+        if !bundle.manifest.channel.is_empty() && bundle.manifest.channel != self.channel {
+            return Ok(CheckResult {
+                available: false,
+                reason: Some(format!(
+                    "manifest channel {} does not match {}",
+                    bundle.manifest.channel, self.channel
+                )),
+                checked: None,
+            });
+        }
+        if !state::rollout_hit(
+            &state.device_id,
+            &bundle.manifest.version,
+            bundle.manifest.build,
+            bundle.manifest.rollout,
+        ) {
+            return Ok(CheckResult {
+                available: false,
+                reason: Some("device is outside the rollout bucket".to_string()),
+                checked: None,
+            });
+        }
+        if !architecture_matches(&bundle.manifest) {
+            return Ok(CheckResult {
+                available: false,
+                reason: Some(format!(
+                    "manifest architectures {:?} do not include {}",
+                    bundle.manifest.architectures,
+                    std::env::consts::ARCH
+                )),
+                checked: None,
+            });
+        }
+
+        let update_id =
+            journal::derive_update_id(&bundle.manifest.product, &bundle.raw, &bundle.signature);
+        state.highest_build = state.highest_build.max(bundle.manifest.build);
+        state::save(&self.work_root, &state)?;
+
+        Ok(CheckResult {
+            available: true,
+            reason: None,
+            checked: Some(CheckedUpdate {
+                bundle,
+                update_id,
+                key_id,
+                current_version: current_version.to_string(),
+                current_build,
+            }),
+        })
+    }
+
+    pub fn stage(&self, checked: &CheckedUpdate, limits: StageLimits) -> Result<StagedUpdate> {
+        let staging_root = self.work_root.join(format!("stage-{}", checked.update_id));
+        if staging_root.exists() {
+            crate::fsutil::remove_any(&staging_root)?;
+        }
+        std::fs::create_dir_all(&staging_root)?;
+        let payload = self.provider.stage_artifact(
+            &checked.bundle.manifest.artifact,
+            &staging_root,
+            limits,
+        )?;
+        Ok(StagedUpdate {
+            checked: checked.clone(),
+            staging_root,
+            payload,
+        })
+    }
+
+    pub fn handoff(
+        &self,
+        staged: &StagedUpdate,
+        updater_exe: &Path,
+        policy: &ApplyPolicy,
+    ) -> Result<HandoffReceipt> {
+        policy.validate()?;
+        if policy.product != self.product {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "handoff",
+                "apply policy product does not match the manager product",
+            ));
+        }
+        let manifest = &staged.checked.bundle.manifest;
+        let update_id = staged.checked.update_id.clone();
+        let journal = Journal::new(
+            &manifest.product,
+            &staged.checked.current_version,
+            staged.checked.current_build,
+            &manifest.version,
+            manifest.build,
+            &manifest.artifact.sha256,
+            manifest.artifact.size,
+            manifest.artifact.install_mode,
+            &staged.checked.bundle.raw,
+            &staged.checked.bundle.signature,
+            &staged.checked.key_id,
+            &state::random_id(),
+        );
+        let journal_path = journal::journal_path(&self.work_root, &update_id);
+        journal::write(&journal, &journal_path)?;
+
+        let mut args = vec![
+            "apply".to_string(),
+            "--journal".to_string(),
+            journal_path.to_string_lossy().into_owned(),
+            "--product".to_string(),
+            policy.product.clone(),
+            "--install-root".to_string(),
+            policy.install_root.to_string_lossy().into_owned(),
+            "--work-root".to_string(),
+            policy.work_root.to_string_lossy().into_owned(),
+            "--relaunch-exe".to_string(),
+            policy.relaunch_exe.clone(),
+            "--health-timeout-ms".to_string(),
+            policy.health_timeout.as_millis().to_string(),
+            "--health-grace-ms".to_string(),
+            policy.health_grace.as_millis().to_string(),
+            "--keep-backups".to_string(),
+            policy.keep_backups.to_string(),
+            "--max-payload-bytes".to_string(),
+            policy.max_payload_bytes.to_string(),
+            "--max-payload-files".to_string(),
+            policy.max_payload_files.to_string(),
+        ];
+        for key in &policy.manifest_public_keys {
+            args.push("--public-key".to_string());
+            args.push(key.clone());
+        }
+        for arg in &policy.relaunch_args {
+            args.push("--relaunch-arg".to_string());
+            args.push(arg.clone());
+        }
+
+        let updater_pid = process::spawn_detached(
+            updater_exe,
+            &args,
+            &SpawnOptions {
+                working_dir: None,
+                environment: Vec::new(),
+                inherit_stdio: false,
+            },
+        )?;
+
+        Ok(HandoffReceipt {
+            journal_path,
+            updater_pid,
+            update_id,
+        })
+    }
+}
+
+fn architecture_matches(manifest: &Manifest) -> bool {
+    if manifest.architectures.is_empty() {
+        return true;
+    }
+    let current = std::env::consts::ARCH;
+    manifest.architectures.iter().any(|value| {
+        let normalized = match value.as_str() {
+            "arm64" => "aarch64",
+            "x64" | "amd64" => "x86_64",
+            other => other,
+        };
+        normalized == current
+    })
+}

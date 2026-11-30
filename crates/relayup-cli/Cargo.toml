@@ -1,0 +1,32 @@
+[package]
+name = "relayup-cli"
+description = "CLI and binaries for the relayup-rs update framework"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "relayup_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "relayup"
+path = "src/bin/relayup.rs"
+
+[[bin]]
+name = "relayup-updater"
+path = "src/bin/relayup-updater.rs"
+
+[[bin]]
+name = "relayup-demo-app"
+path = "src/bin/relayup-demo-app.rs"
+
+[dependencies]
+relayup-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

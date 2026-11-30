@@ -1,0 +1,69 @@
+use clap::{Parser, ValueEnum};
+use relayup_core::error::Result;
+use relayup_core::health;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HealthMode {
+    Ready,
+    Failure,
+    Timeout,
+    None,
+}
+
+#[derive(Parser)]
+#[command(name = "relayup-demo-app", about = "Health-reporting demo application")]
+struct Cli {
+    #[arg(long)]
+    version: String,
+    #[arg(long)]
+    build: u64,
+    #[arg(long, value_enum, default_value_t = HealthMode::Ready)]
+    health_mode: HealthMode,
+    #[arg(long, default_value_t = 2_000)]
+    sleep_ms: u64,
+    /// Optional marker file written outside the install tree.
+    #[arg(long)]
+    marker: Option<PathBuf>,
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    println!(
+        "relayup-demo-app version={} build={}",
+        cli.version, cli.build
+    );
+    if let Some(marker) = &cli.marker {
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(marker, format!("{}\n{}\n", cli.version, cli.build))?;
+    }
+
+    match cli.health_mode {
+        HealthMode::Ready => {
+            let reported = health::report_ready(cli.build)?;
+            if !reported {
+                println!("no health handoff active");
+            }
+        }
+        HealthMode::Failure => {
+            let _ = health::report_failure(cli.build, "demo failure")?;
+            std::process::exit(2);
+        }
+        HealthMode::Timeout => {
+            std::thread::sleep(Duration::from_millis(cli.sleep_ms));
+        }
+        HealthMode::None => {}
+    }
+    Ok(())
+}
