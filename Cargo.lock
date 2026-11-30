@@ -664,6 +664,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

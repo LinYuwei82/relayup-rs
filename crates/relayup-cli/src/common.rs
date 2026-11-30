@@ -61,6 +61,7 @@ impl PolicyArgs {
             keep_backups: self.keep_backups,
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
+            relaunch_in_active_session: false,
         };
         policy.validate()?;
         Ok(policy)

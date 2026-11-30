@@ -12,7 +12,6 @@ use crate::process;
 use crate::signature::Keyring;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Transaction {
@@ -338,7 +337,10 @@ impl Transaction {
             ));
         }
 
-        let server = match HealthServer::bind(&self.journal.update_id) {
+        let server = match HealthServer::bind_with_session_acl(
+            &self.journal.update_id,
+            self.policy.relaunch_in_active_session,
+        ) {
             Ok(server) => server,
             Err(error) => {
                 self.rollback(None)?;
@@ -347,18 +349,19 @@ impl Transaction {
         };
         let endpoint = server.endpoint();
 
-        let mut command = Command::new(&relaunch);
-        command
-            .args(&self.policy.relaunch_args)
-            .current_dir(&self.policy.install_root)
-            .env(ENV_ENDPOINT, &endpoint)
-            .env(ENV_UPDATE_ID, &self.journal.update_id)
-            .env(ENV_NONCE, &self.journal.health_nonce)
-            .env(ENV_BUILD, self.journal.to_build.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = match command.spawn() {
+        let environment = vec![
+            (ENV_ENDPOINT.to_string(), endpoint),
+            (ENV_UPDATE_ID.to_string(), self.journal.update_id.clone()),
+            (ENV_NONCE.to_string(), self.journal.health_nonce.clone()),
+            (ENV_BUILD.to_string(), self.journal.to_build.to_string()),
+        ];
+        let mut child = match process::spawn_relaunch(
+            &relaunch,
+            &self.policy.relaunch_args,
+            &self.policy.install_root,
+            &environment,
+            self.policy.relaunch_in_active_session,
+        ) {
             Ok(child) => child,
             Err(error) => {
                 self.rollback(None)?;
@@ -450,7 +453,7 @@ impl Transaction {
         self.rollback(None)
     }
 
-    fn rollback(&mut self, child: Option<&mut Child>) -> Result<()> {
+    fn rollback(&mut self, child: Option<&mut process::ChildHandle>) -> Result<()> {
         self.transition(JournalState::RollbackPending)?;
         if let Some(child) = child {
             if child.try_wait()?.is_none() {

@@ -147,15 +147,33 @@ $DEMO = "..\.relayup-rs-target\debug\relayup-demo-app.exe"
 # 哈希用 (Get-FileHash -Algorithm SHA256 $DEMO).Hash.ToLower()
 ```
 
-helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowed_account`，且 `relayup-helper serve` 必须由管理员服务或“最高权限”计划任务启动（普通令牌会被拒绝）。配置文件默认要求 root/Administrator 属主；非 root 的本地开发/测试需显式加 `--allow-insecure-config-owner`。
+helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowed_account`。无人值守部署用下面的 `relayup-service` 注册为 LocalSystem 服务；也可以由“最高权限”计划任务启动。配置文件默认要求 root/Administrator 属主；非 root 的本地开发/测试需显式加 `--allow-insecure-config-owner`。
+
+### Windows 服务托管
+
+`relayup-service` 把 helper 注册成自动启动的 Windows 服务，适合无人值守机器。服务以 LocalSystem 运行，安装前需要把 config 属主设为 SYSTEM 或 Administrators（服务启动时会重新做属主校验）：
+
+```powershell
+# 以管理员 PowerShell 运行
+icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
+.\relayup-service.exe install --config C:\ProgramData\relayup\helper.json --name relayup-helper --start
+.\relayup-service.exe status  --name relayup-helper
+.\relayup-service.exe stop    --name relayup-helper
+.\relayup-service.exe uninstall --name relayup-helper
+```
+
+- 服务类型为 `SERVICE_WIN32_OWN_PROCESS` + `SERVICE_AUTO_START`，账号 LocalSystem；SCM failure actions 依次在 5s / 10s / 30s 后重启，并把非崩溃退出也视为失败；服务内部的 helper 线程异常退出后同样会 5s 后自重启。
+- 服务运行在 Session 0。服务模式强制 `relaunch_in_active_session = true`：健康握手阶段用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把新程序启动到当前活动控制台用户会话，并把健康 named pipe 的 ACL 放宽到 Interactive Users（nonce 与 pid 仍校验）。没有活动控制台会话时更新会明确失败并回滚，不会把 GUI 静默启动到 Session 0。
+- `stop` 通过唤醒 named pipe 让 helper 循环退出并等待在途事务结束；`uninstall` 先停服务再删除。生命周期日志默认写到 config 同目录的 `relayup-service.log`。
+
 
 ## 支持的平台与验证状态
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 80 项全绿（`f3ba659` CI 汇总，与本地一致）；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 83 项全绿（`f3ba659` CI 汇总与 12600K 真机一致；含绝对 URL、helper 属主校验与 Windows `start_id` 测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 79 项全绿（`f3ba659` CI 汇总与 Debian 13 真机一致；53 core + 8 HTTP + 15 e2e + 3 FFI）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 85 项全绿（57 core + 8 HTTP + 15 e2e + 3 FFI + 2 service）；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 85 项全绿（58 core + 7 HTTP + 15 e2e + 3 FFI + 2 service，12600K 真机）；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 84 项全绿（56 core + 8 HTTP + 15 e2e + 3 FFI + 2 service，Debian 13 真机）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
 **测试计数来源：** CI 的 `Summarize test counts` step 把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；修改测试后以当次 CI 汇总为准，不再手工猜计数。
@@ -164,17 +182,17 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 **不在范围内（探索项目明确不追的生产特性）：**
 
-- Windows 服务安装/服务包装、Linux systemd 托管：产品化部署形态由 C++ 主线负责。
+- Linux systemd 托管：产品化部署形态由 C++ 主线负责；Windows 服务托管由本仓库的 `relayup-service` 覆盖。
 - `archive: true` 只支持 tar / tar.gz / `.tgz`，zip 解包不做。
 - 树级二进制增量：更新路径回退全量，只使用单文件 RLDP2 delta；树级增量有独立实验实现（`tree_delta.rs` + example），但未接入 updater。
 - 更新器自更新。
-- 真实 CA 代码签名证书与 macOS 公证：生产分发与信任链流程不在探索范围（Authenticode 已用自签根验证逻辑）。
+- Windows Authenticode **签名**：手头没有真实代码签名证书，发布包不做 Authenticode 签名；`relayup platform-verify` 的 Windows 验签路径仍用自签根验证逻辑。macOS 的 Developer ID 签名、公证与 staple 已接入发布流程。
 - 生产 CDN 接入与生产 OSS 5xx 演练：生产环境验证由主线承担；本地 nginx 与故障注入已覆盖缓存、Range、续传和重试机制。
 
 **已知边界与实现限制：**
 
 - Linux root 提权下的安装矩阵未覆盖；Windows 只在普通提权令牌 + `Program Files` 场景实测。
-- helper 从 SSH 会话启动会随会话退出，需要服务或计划任务托管（托管形态本身不在范围内）。
+- helper 由 `relayup-service` 托管后不再依赖登录会话；服务以 LocalSystem 运行，SCM failure actions 覆盖进程级异常退出。服务模式要求存在活动控制台用户会话，否则更新明确失败并回滚。
 - `HelperConfig` 属主默认强制：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；开发测试可用 `relayup-helper serve --allow-insecure-config-owner` 显式绕过（启动时打印警告）。Unix 仍拒绝 group/other 可写文件。已在 12600K 真机验证：Administrators 属主完成真实更新并 `committed`，当前用户属主被接受，`BUILTIN\Users` 属主被 `PermissionDenied` 拒绝，测试开关可启动并打印警告。
 - Unix 的 `HelperConfig` 必须显式配置 `allowed_uid`（Windows 对应 `allowed_account`），否则启动校验失败。
 - `minimum_os` 已参与 check：按数字点分组件比较当前系统版本（macOS `kern.osproductversion`、Linux `VERSION_ID`/内核版本、Windows `RtlGetVersion`），不满足时返回不可用；当前系统版本无法读取时按不满足处理。非数字后缀会被忽略。
@@ -189,14 +207,14 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 - **M0**：workspace、本地 file feed、Ed25519 清单签名、tree/file 全量事务、健康握手、回滚、崩溃恢复、CLI、macOS e2e。
 - **M1**：HTTP provider（HTTPS、镜像回退、Range 续传、重试、大小上限）、定时检查（interval + jitter）。
 - **M2**：受控 tar/tar.gz 解包（`expanded_size`、拒绝链接/越界）、RLDP2 单文件 delta；zip 与树级增量不在范围内。
-- **M3**：Unix socket 与 Windows named pipe 两种特权 helper、`relayup-boot` 监督与 `--recover-pending`、macOS codesign/spctl、Windows Authenticode。
+- **M3**：Unix socket 与 Windows named pipe 两种特权 helper、`relayup-service` Windows 服务托管（自启动 + failure actions + 活动会话 relaunch）、`relayup-boot` 监督与 `--recover-pending`、macOS codesign/spctl、Windows Authenticode。
 - **M4**：`UpdateEvent`（console/jsonl）、`mandatory`/channel/rollout 输出、最小 C ABI（`include/relayup.h`，仅 check）。
 
 ## 仓库结构
 
 ```text
 crates/relayup-core/  清单、签名、provider、journal、事务、健康、helper、platform、events
-crates/relayup-cli/   relayup / relayup-updater / relayup-helper / relayup-boot / relayup-demo-app
+crates/relayup-cli/   relayup / relayup-updater / relayup-helper / relayup-service / relayup-boot / relayup-demo-app
 crates/relayup-ffi/   C ABI（cdylib + staticlib）与 include/relayup.h
 docs/design.md        设计、状态机、安全边界与验证基线
 .github/workflows/    CI（三平台测试）与 tag 发布
@@ -205,7 +223,7 @@ docs/design.md        设计、状态机、安全边界与验证基线
 ## CI 与发布
 
 - CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试，以及 Dependency audit job 运行 `cargo audit`（RustSec Advisory DB）。
-- Release（`.github/workflows/release.yml`）：push `v*` tag 触发三平台构建，打包五个二进制、`include/relayup.h`、README 与许可证，生成 `SHA256SUMS.txt` 并创建 GitHub Release；发行说明取自 `docs/release-notes/<tag>.md`。
+- Release（`.github/workflows/release.yml`）：push `v*` tag 触发三平台构建，打包六个二进制、`include/relayup.h`、README 与许可证，生成 `SHA256SUMS.txt` 并创建 GitHub Release；macOS 产物在打包前用 Developer ID 签名，随后生成 DMG、提交公证、staple 并用 `spctl` 校验（裸 CLI 二进制用 `codesign --verify` 验证，Gatekeeper 只对 DMG 做 app 评估）；发行说明取自 `docs/release-notes/<tag>.md`。macOS 发布需要在仓库配置以下 secrets：`APPLE_CERTIFICATE_P12_BASE64`（Developer ID Application 证书 .p12 的 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_KEYCHAIN_PASSWORD`（CI 临时 keychain 密码）、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_SPECIFIC_PASSWORD`。Windows Authenticode 签名未接入（无代码签名证书）。
 - 首个正式版本为 `v0.1.0`：
 
 ```bash

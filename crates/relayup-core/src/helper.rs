@@ -50,6 +50,12 @@ pub struct HelperConfig {
     pub max_payload_bytes: u64,
     #[serde(default = "default_max_payload_files")]
     pub max_payload_files: u64,
+    /// Windows only: relaunch the GUI application inside the active console
+    /// user session. A helper hosted as a Windows service runs in Session 0,
+    /// where a relaunched GUI would be invisible and the health handshake
+    /// would fail; the service sets this to true.
+    #[serde(default)]
+    pub relaunch_in_active_session: bool,
 }
 
 fn default_schema() -> u32 {
@@ -201,6 +207,7 @@ impl HelperConfig {
             keep_backups: self.keep_backups,
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
+            relaunch_in_active_session: self.relaunch_in_active_session,
         }
     }
 }
@@ -231,7 +238,20 @@ pub struct HelperResponse {
 /// Runs the helper accept loop. Unix listens on a socket, Windows on a named
 /// pipe; both authorize the peer before touching a journal.
 pub fn serve(config: &HelperConfig) -> Result<()> {
-    platform::serve(config)
+    serve_with_shutdown(
+        config,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+}
+
+/// Same as [`serve`], but returns once `stop` is set. A Windows service uses
+/// this so a STOP control can end the blocking accept loop instead of being
+/// killed by the SCM.
+pub fn serve_with_shutdown(
+    config: &HelperConfig,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    platform::serve_with_shutdown(config, stop)
 }
 
 /// Sends one request to a running helper and returns the resulting journal.
@@ -334,7 +354,11 @@ mod platform {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    pub fn serve(config: &HelperConfig) -> Result<()> {
+    pub fn serve_with_shutdown(
+        config: &HelperConfig,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
         let socket = &config.socket_path;
         if let Some(parent) = socket.parent() {
             std::fs::create_dir_all(parent)?;
@@ -348,12 +372,20 @@ mod platform {
             )
         })?;
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
 
-        for stream in listener.incoming() {
-            let mut stream = match stream {
-                Ok(stream) => stream,
+        while !stop.load(Ordering::SeqCst) {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 Err(_) => continue,
             };
+            // Filesystem permissions are not enough: a nonblocking accept loop
+            // must not serve a peer that changed the socket ownership.
+            stream.set_nonblocking(false)?;
             let response = match peer_uid(&stream) {
                 Ok(uid) if config.allowed_uid == Some(uid) => {
                     handle_connection(&mut stream, config)
@@ -522,6 +554,20 @@ pub fn is_elevated() -> bool {
     platform::is_elevated()
 }
 
+/// Whether a helper config is owned by an account a LocalSystem service can
+/// trust. `relayup-service install` checks this up front so it fails with an
+/// actionable message instead of installing a service that refuses to start.
+#[cfg(windows)]
+pub fn config_owner_trusted_for_system(path: &Path) -> Result<bool> {
+    let owner = platform::file_owner_sid(path)?;
+    Ok(owner.eq_ignore_ascii_case("S-1-5-18") || owner.eq_ignore_ascii_case("S-1-5-32-544"))
+}
+
+#[cfg(not(windows))]
+pub fn config_owner_trusted_for_system(_path: &Path) -> Result<bool> {
+    Ok(true)
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -592,7 +638,11 @@ mod platform {
         }
     }
 
-    pub fn serve(config: &HelperConfig) -> Result<()> {
+    pub fn serve_with_shutdown(
+        config: &HelperConfig,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
         let account = config.allowed_account.as_deref().unwrap_or_default().trim();
         let allowed_sid = account_sid(account)?;
         let pipe_name = wide(&config.socket_path.to_string_lossy());
@@ -610,6 +660,9 @@ mod platform {
         };
 
         loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
             let pipe = unsafe {
                 CreateNamedPipeW(
                     pipe_name.as_ptr(),
@@ -630,6 +683,12 @@ mod platform {
             if !connected {
                 unsafe { CloseHandle(pipe) };
                 continue;
+            }
+            // A service STOP wakes ConnectNamedPipe with a throwaway client
+            // connection; close the instance without serving it.
+            if stop.load(Ordering::SeqCst) {
+                unsafe { CloseHandle(pipe) };
+                break;
             }
             let response = match authorize_client(pipe, &allowed_sid) {
                 Ok(()) => handle_pipe(pipe, config),
@@ -659,6 +718,7 @@ mod platform {
                 CloseHandle(pipe);
             }
         }
+        Ok(())
     }
 
     /// Impersonates the pipe client and requires its token SID to equal the
@@ -1042,7 +1102,10 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn serve(_config: &HelperConfig) -> Result<()> {
+    pub fn serve_with_shutdown(
+        _config: &HelperConfig,
+        _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         Err(Error::new(
             ErrorCode::Unsupported,
             "helper",
@@ -1093,6 +1156,7 @@ mod windows_tests {
             keep_backups: 1,
             max_payload_bytes: 1024,
             max_payload_files: 10,
+            relaunch_in_active_session: false,
         }
     }
 
@@ -1147,7 +1211,7 @@ mod windows_tests {
         let pipe = unique_pipe();
         let config = test_config(pipe.clone());
         std::thread::spawn(move || {
-            let _ = platform::serve(&config);
+            let _ = serve(&config);
         });
         let request = HelperRequest {
             protocol: 999,
@@ -1215,5 +1279,46 @@ mod unix_tests {
         );
         let config = HelperConfig::load_with_owner_check(&path, false).unwrap();
         assert_eq!(config.product, "demo");
+    }
+
+    #[test]
+    fn service_mode_flag_reaches_the_apply_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = serde_json::json!({
+            "socket_path": dir.path().join("helper.sock"),
+            "allowed_uid": unsafe { libc::geteuid() },
+            "product": "demo",
+            "install_root": dir.path().join("install"),
+            "work_root": dir.path().join("work"),
+            "relaunch_exe": "demo-app",
+            "manifest_public_keys": ["test-key=AAAA"],
+        });
+        let config: HelperConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!config.relaunch_in_active_session);
+        assert!(!config.policy().relaunch_in_active_session);
+
+        let mut raw = raw;
+        raw["relaunch_in_active_session"] = serde_json::json!(true);
+        let config: HelperConfig = serde_json::from_value(raw).unwrap();
+        assert!(config.policy().relaunch_in_active_session);
+    }
+
+    #[test]
+    fn serve_returns_when_the_shutdown_flag_is_set() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path());
+        let config = HelperConfig::load_with_owner_check(&path, false).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let stop = Arc::clone(&stop);
+            let config = config.clone();
+            std::thread::spawn(move || serve_with_shutdown(&config, stop))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
     }
 }

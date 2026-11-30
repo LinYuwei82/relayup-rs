@@ -269,7 +269,7 @@ applied / health_wait / health_passed 失败
   - macOS：Unix domain socket，`LOCAL_PEERCRED` 校验客户端 uid。
   - Linux：Unix domain socket，`SO_PEERCRED` 校验客户端 uid。
   - Windows：named pipe，`ImpersonateNamedPipeClient` 后比对 token SID；`allowed_account` 必填，SDDL 只放行 SYSTEM / Administrators / 该账号。
-- 启动与托管：helper 必须以 root/Administrator 身份运行；仓库不提供 launchd / systemd 单元，也不提供 Windows 服务包装。从 SSH 会话直接启动会随会话退出，实际使用需由外部服务或“最高权限”计划任务托管。
+- 启动与托管：helper 必须以 root/Administrator 身份运行。Windows 用 `relayup-service` 注册为 LocalSystem 自启动服务（SCM failure actions + 活动会话 relaunch，见 §8.2）；Linux/macOS 仓库不提供 launchd / systemd 单元，从 SSH 会话直接启动会随会话退出，实际使用需由外部服务或“最高权限”计划任务托管。
 
 ---
 
@@ -279,7 +279,7 @@ applied / health_wait / health_passed 失败
 | --- | --- | --- |
 | macOS | **已验证** | 目录事务替换、Unix socket 健康握手、同卷 rename；`codesign` / `spctl` 平台签名校验。 |
 | Linux | **已验证** | Debian 13 真机；同一套 POSIX 代码，Unix socket helper + `SO_PEERCRED`。 |
-| Windows | **已验证** | 目录/文件同卷 rename、named pipe 健康握手与 helper、Authenticode（`WinVerifyTrust`）均实测。 |
+| Windows | **已验证** | 目录/文件同卷 rename、named pipe 健康握手与 helper、`relayup-service` 服务托管（自启动 + failure actions + 活动会话 relaunch）、Authenticode（`WinVerifyTrust`）均实测。 |
 | 其他 | 不支持 | 明确返回 `Unsupported`。 |
 
 Windows 的额外约束：
@@ -359,7 +359,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 - **M1（已完成）**：`HttpProvider`（HTTPS、镜像回退、Range 续传、超时与 5xx/传输错误重试、大小上限）、`AutoCheckScheduler`（interval + jitter + check-on-start）、CLI feed URL 与 `--repeat-seconds`。
 - **M2（已完成，zip 不在范围）**：`archive`（tar/tar.gz/`.tgz` 受控解包，拒绝链接/越界路径，`expanded_size` 与文件数上限）；`delta` 为自研有界 RLDP2 二进制补丁（base/target 哈希、输出上限），用于**单文件安装模式**；树级增量有独立实验模块（`tree_delta.rs` + example）但未接入更新路径，生产路径回退全量；zip 解包返回 `Unsupported`。
 - **M3（Unix 与 Windows 已实现，自更新不在范围）**：
-  - `relayup-helper`：helper protocol 2，受保护 `HelperConfig`（Unix 拒绝 group/other 可写），Unix socket + `SO_PEERCRED`（Linux）/ `LOCAL_PEERCRED`（macOS）客户端校验，Windows named pipe + `ImpersonateNamedPipeClient` 后比对 token SID（`allowed_account` 必填，SDDL 仅放行 SYSTEM/Administrators/该账号），payload 复制后复核哈希再执行事务；`relayup update --helper-socket` 在两端走同一通道。Windows 端 helper 由外部服务/计划任务提权启动，非提权令牌会直接拒绝服务。
+  - `relayup-helper`：helper protocol 2，受保护 `HelperConfig`（Unix 拒绝 group/other 可写），Unix socket + `SO_PEERCRED`（Linux）/ `LOCAL_PEERCRED`（macOS）客户端校验，Windows named pipe + `ImpersonateNamedPipeClient` 后比对 token SID（`allowed_account` 必填，SDDL 仅放行 SYSTEM/Administrators/该账号），payload 复制后复核哈希再执行事务；`relayup update --helper-socket` 在两端走同一通道。Windows 端由 `relayup-service` 注册为 LocalSystem 自启动服务：SCM failure actions 5s/10s/30s 重启（非崩溃退出也算失败），服务内 helper 线程异常退出后 5s 自重启；服务模式用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把程序启动到活动控制台会话，并把健康管道 ACL 放宽到 Interactive Users（nonce/pid 仍校验）。非提权令牌仍会拒绝服务。
   - `relayup-boot`：监督应用、早期退出后恢复 journal、`--recover-pending` 扫描最新未完成 handoff。
   - `platform`：macOS `codesign --verify --deep --strict` + `spctl -a -t exec`；Windows `WinVerifyTrust` Authenticode（缓存/离线链校验，未签名、不受信根、摘要不符均返回 `verified:false` 与原因）。
   - Windows health IPC：`HealthServer` 改为 named pipe（accept 线程 + 通道），应用侧 `report_ready/report_failure` 走同一管道；Windows 上 apply/回滚链路因此可用。
@@ -369,14 +369,15 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：54 个 core 单元测试、8 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 80 个全部通过（`f3ba659` CI 汇总，与本地一致）。新增覆盖包括 HTTP 增量 staging、`minimum_os` 拒绝、product 维度状态迁移与流式 `create_file`/`apply_file`。
+- `cargo test --workspace`：57 个 core 单元测试、8 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 85 个全部通过（2026-12-01 本机实跑）。新增覆盖包括 HTTP 增量 staging、`minimum_os` 拒绝、product 维度状态迁移、流式 `create_file`/`apply_file`、helper 优雅停止与服务模式配置传递。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
+- macOS 发布签名（真机，2026-12-01）：六个 release 二进制用 `Developer ID Application: Yuwei Lin (BMCUC4B6XX)` 加 hardened runtime 与 timestamp 签名，`codesign --verify --strict` 全部通过；DMG 签名后提交 `notarytool`，返回 `Accepted`（submission id 记录在本地验证输出），`stapler staple` + `validate` 通过，`spctl --assess --type open --context context:primary-signature` 返回 `accepted source=Notarized Developer ID`。裸 CLI 二进制用 `spctl --type execute` 会得到 "does not seem to be an app"（CLI 不走 app 评估），因此以 `codesign` 验证为准；tar.gz 内二进制与 DMG 内容同哈希，已随 DMG 公证。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：真机基线为 38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
-- 当前 `f3ba659` 的 CI 汇总与 12600K 真机均为 **58 core + 7 HTTP + 15 e2e + 3 FFI = 83 项全部通过**；此前 `9290e7b` 的 CI 基线为 71 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
+- `cargo test --workspace`：真机基线为 58 个 core 单元测试、7 个 HTTP 集成测试、15 个 CLI e2e、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 85 个全部通过。Windows 相比 macOS 多出核心平台测试（SID 解析、named pipe 拒绝不支持协议、`start_id` 等），HTTP 少 1 项（仅 Unix 的 executable 位断言）。
+- 当前 12600K 真机为 **58 core + 7 HTTP + 15 e2e + 3 FFI + 2 service = 85 项全部通过**（2026-12-01 实跑）；此前 `f3ba659` 的 CI 基线为 83 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
@@ -390,17 +391,18 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 - 非提权 helper（真机）：以 Medium 完整性级别启动 `relayup-helper serve`，被拒绝服务并返回 `PermissionDenied`，不是静默退出。
 - `Program Files` 安装（真机）：安装到 `C:\Program Files\...`，由提权 helper 接收中等完整性客户端的 named pipe 请求，journal 到达 `committed`；安装目录 ACL 保持，Windows Defender 事件日志无相关拦截或静默回滚记录。
 - HelperConfig 属主校验（真机，提交 `529ffee`）：`cargo build --workspace` 在 MSVC 下通过；配置属主为 `BUILTIN\Administrators` 时不带测试开关启动 helper，经 named pipe 完成真实更新，journal `committed`、`health_passed=true`，安装文件哈希与 feed 一致，新版本重启标记 `9.9.9` / `99`；属主改为 `I5-12600K\pc` 时 helper 正常启动（当前提权用户分支）；改为 `BUILTIN\Users`（`S-1-5-32-545`）时 helper 退出码 1 并返回 `PermissionDenied`；同配置加 `--allow-insecure-config-owner` 可启动并打印警告。验证后属主已恢复为 `BUILTIN\Administrators`。
-- 仍需服务托管：helper 从 SSH 会话直接启动会随会话退出；实际部署需 Windows 服务或“最高权限”计划任务。
-- 仍未实测：真实 CA 代码签名证书、真实 root 提权。
-- 不在范围内：Windows 服务安装/服务包装本身、macOS 公证、zip、更新器自更新；树级增量仅保留实验模块，不接入更新路径。
+- Windows 服务托管（真机）：`relayup-service install --start` 后 `sc qc` 显示 `AUTO_START` 与 `LocalSystem`，`status` 返回 `running`；通过服务托管的 named pipe 完成真实更新，`state=committed`、`health_passed=true`，安装文件哈希与 feed 一致，活动会话中 demo app 的 marker 为 `9.9.9` / `99`。`taskkill /F` 强杀服务进程后系统日志出现 SCM 7031，约 5s 后以新 PID 恢复，并通过恢复后的服务再完成一次 3.0.0 更新（同样 committed）。`stop` 优雅退出（日志 `helper stopped` / `service stopped`），`uninstall` 后 `sc query` 返回 1060。服务停止通过唤醒 named pipe 实现，不依赖硬杀。
+- 仍需服务托管：无（已由 `relayup-service` 覆盖）。
+- 仍未实测：真实 CA 代码签名证书、真实 root 提权；服务模式在“无活动控制台会话”时的回滚路径只按代码约束设计，未在断开所有用户会话的机器上实测。
+- 不在范围内：Windows Authenticode 签名（无代码签名证书）、Linux systemd、zip、更新器自更新；树级增量仅保留实验模块，不接入更新路径。macOS 公证已接入发布流程。
 
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：`f3ba659` 的 CI 汇总与 Debian 13 真机均为 **79 项全部通过**（53 core + 8 HTTP + 15 e2e + 3 FFI）；此前 `9290e7b` 为 68 项。
+- `cargo test --workspace`：Debian 13 真机为 **84 项全部通过**（56 core + 8 HTTP + 15 e2e + 3 FFI + 2 service，2026-12-01 实跑）；此前 `f3ba659` 基线为 79 项。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
-- 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。
+- 说明：helper 由当前 SSH 会话启动，Linux 侧未做 systemd 托管（不在范围）；会话结束进程即退出。
 
 ### 8.4 公网 HTTPS 验证基线（`dl.xiaotu.online`）
 

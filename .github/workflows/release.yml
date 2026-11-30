@@ -32,6 +32,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: cargo build --release --workspace
+      - name: Import Developer ID certificate (macOS)
+        if: matrix.target == 'macos-arm64'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]; then
+            echo "::error::APPLE_CERTIFICATE_P12_BASE64 is not configured"
+            exit 1
+          fi
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security create-keychain -p "$APPLE_KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
+          security unlock-keychain -p "$APPLE_KEYCHAIN_PASSWORD" build.keychain
+          security import "$RUNNER_TEMP/developer-id.p12" -k build.keychain \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s build.keychain
+          security default-keychain -s build.keychain
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$APPLE_KEYCHAIN_PASSWORD" build.keychain
+          security find-identity -v -p codesigning
+      - name: Sign binaries (macOS)
+        if: matrix.target == 'macos-arm64'
+        run: |
+          set -euo pipefail
+          identity=$(security find-identity -v -p codesigning build.keychain \
+            | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n1)
+          if [ -z "$identity" ]; then
+            echo "::error::no Developer ID Application identity in the imported keychain"
+            exit 1
+          fi
+          for bin in relayup relayup-updater relayup-helper relayup-boot relayup-demo-app relayup-service; do
+            codesign --force --options runtime --timestamp --sign "$identity" "target/release/$bin"
+          done
+          for bin in relayup relayup-updater relayup-helper relayup-boot relayup-demo-app relayup-service; do
+            codesign --verify --strict --verbose=2 "target/release/$bin"
+          done
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -39,20 +78,57 @@ jobs:
           set -euo pipefail
           name="relayup-rs-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name/include"
-          cp target/release/relayup target/release/relayup-updater target/release/relayup-helper target/release/relayup-boot target/release/relayup-demo-app "dist/$name/"
+          cp target/release/relayup target/release/relayup-updater target/release/relayup-helper target/release/relayup-boot target/release/relayup-demo-app target/release/relayup-service "dist/$name/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp include/relayup.h "dist/$name/include/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
+          if [ "${{ matrix.target }}" = "macos-arm64" ]; then
+            hdiutil create -volname "$name" -srcfolder "dist/$name" -ov -format UDZO "dist/$name.dmg"
+          fi
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
           $name = "relayup-rs-$env:GITHUB_REF_NAME-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name/include" | Out-Null
-          Copy-Item target/release/relayup.exe,target/release/relayup-updater.exe,target/release/relayup-helper.exe,target/release/relayup-boot.exe,target/release/relayup-demo-app.exe "dist/$name/"
+          Copy-Item target/release/relayup.exe,target/release/relayup-updater.exe,target/release/relayup-helper.exe,target/release/relayup-boot.exe,target/release/relayup-demo-app.exe,target/release/relayup-service.exe "dist/$name/"
           Copy-Item README.md,LICENSE-MIT,LICENSE-APACHE "dist/$name/"
           Copy-Item include/relayup.h "dist/$name/include/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - name: Notarize and staple (macOS)
+        if: matrix.target == 'macos-arm64'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+            echo "::error::APPLE_ID, APPLE_TEAM_ID and APPLE_APP_SPECIFIC_PASSWORD must be configured"
+            exit 1
+          fi
+          name="relayup-rs-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          dmg="dist/$name.dmg"
+          identity=$(security find-identity -v -p codesigning build.keychain \
+            | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n1)
+          codesign --force --timestamp --sign "$identity" "$dmg"
+          xcrun notarytool submit "$dmg" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait --output-format json | tee "$RUNNER_TEMP/notarize.json"
+          python3 - "$RUNNER_TEMP/notarize.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              result = json.load(handle)
+          print(f"notarization status: {result.get('status')}")
+          if result.get("status") != "Accepted":
+              sys.exit(1)
+          PY
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature -v "$dmg"
       - name: Checksums
         shell: bash
         run: |
@@ -64,7 +140,7 @@ jobs:
             sha="shasum -a 256"
           fi
           : > "SHA256SUMS-${{ matrix.target }}.txt"
-          for file in *.tar.gz *.zip; do
+          for file in *.tar.gz *.zip *.dmg; do
             [ -e "$file" ] || continue
             $sha "$file" >> "SHA256SUMS-${{ matrix.target }}.txt"
           done

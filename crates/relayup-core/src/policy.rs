@@ -20,6 +20,9 @@ pub struct ApplyPolicy {
     pub keep_backups: u32,
     pub max_payload_bytes: u64,
     pub max_payload_files: u64,
+    /// Windows service mode: relaunch the GUI application in the active user
+    /// session instead of the service's Session 0. Ignored on Unix.
+    pub relaunch_in_active_session: bool,
 }
 
 impl ApplyPolicy {

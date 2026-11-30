@@ -223,7 +223,19 @@ mod platform {
 
     impl HealthServer {
         pub fn bind(update_id: &str) -> Result<Self> {
+            Self::bind_with_session_acl(update_id, false)
+        }
+
+        /// `allow_interactive_session` widens the named-pipe ACL to Interactive
+        /// Users for the Windows service relaunch path. The nonce/pid checks
+        /// still authenticate the report; the ACL only lets the relaunched
+        /// process reach the pipe at all.
+        pub fn bind_with_session_acl(
+            update_id: &str,
+            allow_interactive_session: bool,
+        ) -> Result<Self> {
             let path = endpoint_path(update_id);
+            let _ = allow_interactive_session;
             let _ = std::fs::remove_file(&path);
             let listener = UnixListener::bind(&path).map_err(|error| {
                 Error::new(
@@ -299,9 +311,13 @@ mod winpipe {
     use super::*;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, INVALID_HANDLE_VALUE,
     };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
         SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
@@ -318,8 +334,55 @@ mod winpipe {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub(super) fn create_instance(name: &str) -> Result<HANDLE> {
+    /// Owns an SDDL-derived security descriptor until the pipe is created.
+    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as _) };
+            }
+        }
+    }
+
+    impl SecurityDescriptor {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let text = wide(sddl);
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                ));
+            }
+            Ok(Self(descriptor))
+        }
+    }
+
+    pub(super) fn create_instance(name: &str, allow_interactive_session: bool) -> Result<HANDLE> {
         let wide = wide(name);
+        let descriptor = if allow_interactive_session {
+            Some(SecurityDescriptor::from_sddl(
+                "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)",
+            )?)
+        } else {
+            None
+        };
+        let attributes = descriptor.as_ref().map(|descriptor| SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        });
+        let attributes = attributes
+            .as_ref()
+            .map_or(std::ptr::null(), |attributes| attributes as *const _);
         let handle = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
@@ -329,7 +392,7 @@ mod winpipe {
                 PIPE_BUFFER,
                 PIPE_BUFFER,
                 0,
-                std::ptr::null(),
+                attributes,
             )
         };
         if handle == INVALID_HANDLE_VALUE {
@@ -527,8 +590,18 @@ mod platform {
 
     impl HealthServer {
         pub fn bind(update_id: &str) -> Result<Self> {
+            Self::bind_with_session_acl(update_id, false)
+        }
+
+        pub fn bind_with_session_acl(
+            update_id: &str,
+            allow_interactive_session: bool,
+        ) -> Result<Self> {
             let endpoint = endpoint_name(update_id);
-            let first = Pipe(winpipe::create_instance(&endpoint)?);
+            let first = Pipe(winpipe::create_instance(
+                &endpoint,
+                allow_interactive_session,
+            )?);
             let (tx, rx) = mpsc::channel();
             let name = endpoint.clone();
             std::thread::spawn(move || {
@@ -549,7 +622,7 @@ mod platform {
                     {
                         break;
                     }
-                    current = match winpipe::create_instance(&name) {
+                    current = match winpipe::create_instance(&name, allow_interactive_session) {
                         Ok(handle) => Pipe(handle),
                         Err(_) => break,
                     };
