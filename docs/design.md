@@ -360,7 +360,8 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。此后新增 4 个 HTTP provider 的绝对 URL 单元测试（平台无关），尚未在 Windows 重跑；重跑后应为 62。
+- `cargo test --workspace`：真机基线为 38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- 新增 4 个 HTTP provider 绝对 URL 单元测试与 2 个 Windows helper 配置测试后，GitHub Actions `windows-latest`（提交 `5ad2d7b`）实测 **44 core + 5 HTTP + 12 e2e + 3 FFI = 64 项全部通过**。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
