@@ -369,14 +369,14 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：54 个 core 单元测试、8 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 80 个全部通过。新增覆盖包括 HTTP 增量 staging、`minimum_os` 拒绝、product 维度状态迁移与流式 `create_file`/`apply_file`。
+- `cargo test --workspace`：54 个 core 单元测试、8 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 80 个全部通过（`f3ba659` CI 汇总，与本地一致）。新增覆盖包括 HTTP 增量 staging、`minimum_os` 拒绝、product 维度状态迁移与流式 `create_file`/`apply_file`。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
 - `cargo test --workspace`：真机基线为 38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
-- 当前工作树（基于 `529ffee`）在 12600K 真机 `cargo test --workspace` 实测 **58 core + 7 HTTP + 15 e2e + 3 FFI = 83 项全部通过**；此前 `9290e7b` 的 CI 基线为 71 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行。
+- 当前 `f3ba659` 的 CI 汇总与 12600K 真机均为 **58 core + 7 HTTP + 15 e2e + 3 FFI = 83 项全部通过**；此前 `9290e7b` 的 CI 基线为 71 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
@@ -397,7 +397,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：提交 `994e7b4` 真机 **79 项全部通过**（53 core + 8 HTTP + 15 e2e + 3 FFI）；此前 `9290e7b` 为 68 项。
+- `cargo test --workspace`：`f3ba659` 的 CI 汇总与 Debian 13 真机均为 **79 项全部通过**（53 core + 8 HTTP + 15 e2e + 3 FFI）；此前 `9290e7b` 为 68 项。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。

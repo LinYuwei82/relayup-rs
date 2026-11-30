@@ -153,10 +153,12 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 80 项全绿（当前工作树）；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 83 项全绿（当前工作树，基于 `529ffee`；含绝对 URL、helper 属主校验与 Windows `start_id` 测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 真机 79 项全绿（`994e7b4`；53 core + 8 HTTP + 15 e2e + 3 FFI）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 80 项全绿（`f3ba659` CI 汇总，与本地一致）；`codesign` + `spctl` 平台签名校验可用 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 83 项全绿（`f3ba659` CI 汇总与 12600K 真机一致；含绝对 URL、helper 属主校验与 Windows `start_id` 测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 79 项全绿（`f3ba659` CI 汇总与 Debian 13 真机一致；53 core + 8 HTTP + 15 e2e + 3 FFI）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
+
+**测试计数来源：** CI 的 `Summarize test counts` step 把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；修改测试后以当次 CI 汇总为准，不再手工猜计数。
 
 **CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
 
