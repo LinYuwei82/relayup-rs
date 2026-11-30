@@ -3,31 +3,67 @@ use crate::fsutil::{read_limited, write_atomic};
 use crate::hash::sha256_bytes;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE: &str = "update-state.json";
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct UpdateState {
+pub struct ProductState {
     #[serde(default)]
     pub highest_build: u64,
     #[serde(default)]
     pub device_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateState {
+    #[serde(default)]
+    pub products: BTreeMap<String, ProductState>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawState {
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    highest_build: u64,
+    #[serde(default)]
+    products: BTreeMap<String, ProductState>,
+}
+
 pub fn state_path(work_root: &Path) -> PathBuf {
     work_root.join(STATE_FILE)
 }
 
-pub fn load_or_init(work_root: &Path, device_id: Option<String>) -> Result<UpdateState> {
+pub fn load_or_init(
+    work_root: &Path,
+    product: &str,
+    device_id: Option<String>,
+) -> Result<UpdateState> {
     let path = state_path(work_root);
-    let mut state: UpdateState = fs_read(&path)?.unwrap_or_default();
-    if let Some(device_id) = device_id.filter(|value| !value.trim().is_empty()) {
-        state.device_id = device_id;
+    let raw: RawState = fs_read(&path)?.unwrap_or_default();
+    let mut state = UpdateState {
+        products: raw.products,
+    };
+    // Migrate the pre-product format by assigning its fields to the product
+    // that is checking now. The next save rewrites the file in the new shape.
+    if state.products.is_empty() && (!raw.device_id.trim().is_empty() || raw.highest_build > 0) {
+        state.products.insert(
+            product.to_string(),
+            ProductState {
+                highest_build: raw.highest_build,
+                device_id: raw.device_id,
+            },
+        );
     }
-    if state.device_id.trim().is_empty() {
-        state.device_id = random_id();
+    let entry = state.products.entry(product.to_string()).or_default();
+    if let Some(device_id) = device_id.filter(|value| !value.trim().is_empty()) {
+        entry.device_id = device_id;
+    }
+    if entry.device_id.trim().is_empty() {
+        entry.device_id = random_id();
     }
     Ok(state)
 }
@@ -38,7 +74,7 @@ pub fn save(work_root: &Path, state: &UpdateState) -> Result<()> {
     write_atomic(&state_path(work_root), &bytes)
 }
 
-fn fs_read(path: &Path) -> Result<Option<UpdateState>> {
+fn fs_read(path: &Path) -> Result<Option<RawState>> {
     match read_limited(path, MAX_STATE_BYTES) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
             Error::new(
@@ -88,11 +124,47 @@ mod tests {
     #[test]
     fn state_roundtrip_and_device_id() {
         let root = tempfile::tempdir().unwrap();
-        let state = load_or_init(root.path(), None).unwrap();
-        assert_eq!(state.device_id.len(), 32);
+        let state = load_or_init(root.path(), "demo", None).unwrap();
+        let device_id = state.products["demo"].device_id.clone();
+        assert_eq!(device_id.len(), 32);
         save(root.path(), &state).unwrap();
-        let loaded = load_or_init(root.path(), None).unwrap();
-        assert_eq!(loaded.device_id, state.device_id);
+        let loaded = load_or_init(root.path(), "demo", None).unwrap();
+        assert_eq!(loaded.products["demo"].device_id, device_id);
+    }
+
+    #[test]
+    fn products_have_independent_device_ids_and_builds() {
+        let root = tempfile::tempdir().unwrap();
+        let mut demo = load_or_init(root.path(), "demo", None).unwrap();
+        demo.products.get_mut("demo").unwrap().highest_build = 7;
+        save(root.path(), &demo).unwrap();
+
+        let mut other = load_or_init(root.path(), "other", None).unwrap();
+        assert_ne!(
+            other.products["other"].device_id,
+            demo.products["demo"].device_id
+        );
+        assert_eq!(other.products["other"].highest_build, 0);
+        other.products.get_mut("other").unwrap().highest_build = 9;
+        save(root.path(), &other).unwrap();
+
+        let loaded = load_or_init(root.path(), "demo", None).unwrap();
+        assert_eq!(loaded.products["demo"].highest_build, 7);
+        assert_eq!(loaded.products["other"].highest_build, 9);
+    }
+
+    #[test]
+    fn legacy_state_migrates_to_the_current_product() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state_path(root.path()),
+            br#"{"device_id":"legacy-device","highest_build":5}"#,
+        )
+        .unwrap();
+        let state = load_or_init(root.path(), "demo", None).unwrap();
+        assert_eq!(state.products["demo"].device_id, "legacy-device");
+        assert_eq!(state.products["demo"].highest_build, 5);
+        assert!(!state.products.contains_key("other"));
     }
 
     #[test]
@@ -100,7 +172,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(state_path(root.path()), b"{not json").unwrap();
         assert_eq!(
-            load_or_init(root.path(), None).unwrap_err().code,
+            load_or_init(root.path(), "demo", None).unwrap_err().code,
             ErrorCode::InvalidState
         );
     }

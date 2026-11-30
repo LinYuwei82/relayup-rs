@@ -26,7 +26,7 @@
 
 差异：relayup-rs 只覆盖核心更新链路；安装器 UI、稳定 bootstrapper 等产品化能力不在探索范围内，由 C++ 主线承担。
 
-- 单文件增量（RLDP2）目前只在本地文件 feed（`FileProvider`）生效；`HttpProvider` 未实现 `stage_delta`，走 trait 默认的 `Ok(None)`，因此公网 HTTPS 一律下载全量产物。
+- 单文件增量（RLDP2）对 `FileProvider` 与 `HttpProvider` 都可用：HTTP 会下载补丁、用本地基文件流式应用并核对目标哈希，补丁不可用或哈希不匹配时回退全量产物。
 - rollout 分桶与 C++ 主线共用同一算法：`sha256(device_id|version|build)` 十六进制摘要前 8 位解析为 `u32` 再 `% 100`；共享测试向量固定在 `crates/relayup-core/tests/vectors/rollout_buckets.json`。
 
 ## 探索实验
@@ -153,9 +153,9 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 69 项全绿；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 71 项全绿（`9290e7b`；含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（`529ffee`：正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效，`cargo build` 通过） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 68 项全绿（`9290e7b`；真机此前 60 项）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 80 项全绿（当前工作树）；`codesign` + `spctl` 平台签名校验可用 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 83 项全绿（当前工作树，基于 `529ffee`；含绝对 URL、helper 属主校验与 Windows `start_id` 测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 68 项全绿（`9290e7b`；当前工作树新增用例后的 Linux 计数待流水线刷新）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
 **CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
@@ -175,11 +175,12 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 - helper 从 SSH 会话启动会随会话退出，需要服务或计划任务托管（托管形态本身不在范围内）。
 - `HelperConfig` 属主默认强制：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；开发测试可用 `relayup-helper serve --allow-insecure-config-owner` 显式绕过（启动时打印警告）。Unix 仍拒绝 group/other 可写文件。已在 12600K 真机验证：Administrators 属主完成真实更新并 `committed`，当前用户属主被接受，`BUILTIN\Users` 属主被 `PermissionDenied` 拒绝，测试开关可启动并打印警告。
 - Unix 的 `HelperConfig` 必须显式配置 `allowed_uid`（Windows 对应 `allowed_account`），否则启动校验失败。
-- `minimum_os` 只解析不执行：check 实际只做架构过滤，不会因为清单里的最低系统版本拒绝更新。
-- 设备身份与防降级状态按 work root 共享：`update-state.json` 只有 `device_id` 和 `highest_build`，不带 product；复用同一 work root 会共享两者，换 work root 会重新生成 device_id（rollout 分桶随之变化）并重置 highest_build。
+- `minimum_os` 已参与 check：按数字点分组件比较当前系统版本（macOS `kern.osproductversion`、Linux `VERSION_ID`/内核版本、Windows `RtlGetVersion`），不满足时返回不可用；当前系统版本无法读取时按不满足处理。非数字后缀会被忽略。
+- 设备身份与防降级状态按 product 分桶：`update-state.json` 的 `products` 下每个 product 各自保存 `device_id` 与 `highest_build`；旧格式加载时迁移到当前 product。`highest_build` 仍只在更新真正判定为 available 后写入。
 - HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持，HTTP 会返回 `Unsupported`。
 - Windows 若把 updater 放进“退出即杀”的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job，否则可能中途被杀。
-- Windows 的 `process::start_id` 返回空字符串，PID 复用防护目前只在 Linux/macOS 有实际值。
+- Windows 的 `process::start_id` 使用 `GetProcessTimes` 的进程创建时间，PID 复用防护在三个平台都有实际值。
+- 流式 delta 的基文件索引有上限（约 26 万个窗口，超大文件按步长采样）；补丁质量可能下降，但 `apply_file` 的目标哈希校验保证正确性。
 
 ## 里程碑
 

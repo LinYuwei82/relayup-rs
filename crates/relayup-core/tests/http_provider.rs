@@ -1,3 +1,4 @@
+use relayup_core::delta;
 use relayup_core::error::ErrorCode;
 use relayup_core::hash::sha256_bytes;
 use relayup_core::provider::http::HttpProvider;
@@ -112,6 +113,14 @@ struct Feed {
 }
 
 fn build_feed(payload: &[u8], extra_artifact: serde_json::Value) -> Feed {
+    build_feed_with(payload, extra_artifact, json!({}))
+}
+
+fn build_feed_with(
+    payload: &[u8],
+    extra_artifact: serde_json::Value,
+    extra_manifest: serde_json::Value,
+) -> Feed {
     let root = tempfile::tempdir().unwrap();
     let keys = KeyPair::generate();
     let mut artifact = json!({
@@ -125,7 +134,7 @@ fn build_feed(payload: &[u8], extra_artifact: serde_json::Value) -> Feed {
             artifact[key] = value.clone();
         }
     }
-    let manifest = serde_json::to_vec_pretty(&json!({
+    let mut manifest_value = json!({
         "schema": 1,
         "product": "demo",
         "version": "2.0.0",
@@ -135,8 +144,13 @@ fn build_feed(payload: &[u8], extra_artifact: serde_json::Value) -> Feed {
         "key_id": "test-key",
         "signature_url": "manifest.sig",
         "artifact": artifact
-    }))
-    .unwrap();
+    });
+    if let Some(extra) = extra_manifest.as_object() {
+        for (key, value) in extra {
+            manifest_value[key] = value.clone();
+        }
+    }
+    let manifest = serde_json::to_vec_pretty(&manifest_value).unwrap();
     let signature = keys.sign_bytes(&manifest).into_bytes();
     Feed {
         _root: root,
@@ -304,6 +318,75 @@ fn http_stage_rejects_a_hash_mismatch() {
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
     let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
     assert_eq!(error.code, ErrorCode::HashMismatch);
+}
+
+#[test]
+fn http_delta_stages_from_a_base_file() {
+    let base: Vec<u8> = (0..8192u32).flat_map(|value| value.to_le_bytes()).collect();
+    let mut target = base.clone();
+    target[512..516].copy_from_slice(b"rust");
+    target.extend_from_slice(b"http delta tail");
+    let patch = delta::create(&base, &target).unwrap();
+
+    let feed = Arc::new(build_feed(
+        &target,
+        json!({
+            "deltas": [{
+                "format": "rldp2",
+                "url": "patch.bin",
+                "from_sha256": sha256_bytes(&base),
+                "to_sha256": sha256_bytes(&target),
+                "size": patch.len()
+            }]
+        }),
+    ));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let patch_hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&patch_hits);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/patch.bin" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: patch.clone(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let base_dir = tempfile::tempdir().unwrap();
+    let base_path = base_dir.path().join("installed.bin");
+    std::fs::write(&base_path, &base).unwrap();
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager
+        .stage_with_base(&checked, Some(&base_path), StageLimits::default())
+        .unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), target);
+    assert!(
+        patch_hits.load(Ordering::SeqCst) >= 1,
+        "expected the HTTP delta endpoint to be used"
+    );
+}
+
+#[test]
+fn minimum_os_blocks_updates_on_older_systems() {
+    let payload = b"payload".to_vec();
+    let feed = Arc::new(build_feed_with(
+        &payload,
+        json!({}),
+        json!({ "minimum_os": "999.0" }),
+    ));
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+
+    let result = manager.check("1.0.0", 1).unwrap();
+    assert!(!result.available);
+    let reason = result.reason.unwrap();
+    assert!(reason.contains("999.0"), "unexpected reason: {reason}");
 }
 
 #[test]

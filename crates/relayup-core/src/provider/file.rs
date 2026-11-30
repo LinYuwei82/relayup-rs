@@ -2,7 +2,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::{
     copy_file_limited, copy_tree_limited, read_limited, remove_any, safe_join, MAX_MANIFEST_BYTES,
 };
-use crate::hash::{sha256_bytes, sha256_file, sha256_tree};
+use crate::hash::{sha256_file, sha256_tree};
 use crate::manifest::{Artifact, InstallMode, Manifest};
 use crate::provider::{resolve_signature, ManifestBundle, StageLimits, UpdateProvider};
 use std::fs;
@@ -106,12 +106,14 @@ impl FileProvider {
         if !base.is_file() {
             return Ok(None);
         }
-        let base_bytes = match read_limited(base, limits.max_bytes) {
-            Ok(bytes) => bytes,
+        let base_hash = match sha256_file(base) {
+            Ok(hash) => hash,
             Err(_) => return Ok(None),
         };
-        let base_hash = sha256_bytes(&base_bytes);
         for delta in &artifact.deltas {
+            if !delta.format.is_empty() && delta.format != "rldp2" {
+                continue;
+            }
             if delta.from_sha256 != base_hash || delta.to_sha256 != artifact.sha256 {
                 continue;
             }
@@ -119,28 +121,35 @@ impl FileProvider {
                 Ok(path) => path,
                 Err(_) => continue,
             };
-            let patch = match read_limited(&patch_path, limits.max_bytes) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
+            let patch_size = match fs::metadata(&patch_path) {
+                Ok(metadata) if metadata.is_file() => metadata.len(),
+                _ => continue,
             };
-            if delta.size != 0 && patch.len() as u64 != delta.size {
+            if patch_size > limits.max_bytes || (delta.size != 0 && patch_size != delta.size) {
                 continue;
             }
-            match crate::delta::apply(&base_bytes, &patch, limits.max_bytes) {
-                Ok(output) => {
-                    if sha256_bytes(&output) != artifact.sha256 {
+            fs::create_dir_all(staging_root)?;
+            let destination = staging_root.join("payload");
+            let temporary = staging_root.join("payload.part");
+            let _ = remove_any(&temporary);
+            match crate::delta::apply_file(base, &patch_path, &temporary, limits.max_bytes) {
+                Ok(()) => {
+                    let actual = sha256_file(&temporary)?;
+                    if actual != artifact.sha256 {
+                        let _ = remove_any(&temporary);
                         continue;
                     }
-                    let destination = staging_root.join("payload");
-                    fs::create_dir_all(staging_root)?;
                     remove_any(&destination)?;
-                    fs::write(&destination, &output)?;
+                    fs::rename(&temporary, &destination)?;
                     if let Ok(metadata) = fs::metadata(base) {
                         let _ = fs::set_permissions(&destination, metadata.permissions());
                     }
                     return Ok(Some(destination));
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    let _ = remove_any(&temporary);
+                    continue;
+                }
             }
         }
         Ok(None)

@@ -435,20 +435,17 @@ fn delta(action: DeltaCommand) -> Result<()> {
             target,
             output,
         } => {
-            let base_bytes = fs::read(&base)?;
-            let target_bytes = fs::read(&target)?;
-            let patch = relayup_core::delta::create(&base_bytes, &target_bytes)?;
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&output, &patch)?;
+            relayup_core::delta::create_file(&base, &target, &output)?;
             println!(
                 "{}",
                 serde_json::json!({
                     "patch": output,
-                    "size": patch.len(),
-                    "base_sha256": relayup_core::hash::sha256_bytes(&base_bytes),
-                    "target_sha256": relayup_core::hash::sha256_bytes(&target_bytes),
+                    "size": fs::metadata(&output)?.len(),
+                    "base_sha256": relayup_core::hash::sha256_file(&base)?,
+                    "target_sha256": relayup_core::hash::sha256_file(&target)?,
                 })
             );
             Ok(())
@@ -459,19 +456,16 @@ fn delta(action: DeltaCommand) -> Result<()> {
             output,
             max_output,
         } => {
-            let base_bytes = fs::read(&base)?;
-            let patch_bytes = fs::read(&patch)?;
-            let target = relayup_core::delta::apply(&base_bytes, &patch_bytes, max_output)?;
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&output, &target)?;
+            relayup_core::delta::apply_file(&base, &patch, &output, max_output)?;
             println!(
                 "{}",
                 serde_json::json!({
                     "output": output,
-                    "size": target.len(),
-                    "sha256": relayup_core::hash::sha256_bytes(&target),
+                    "size": fs::metadata(&output)?.len(),
+                    "sha256": relayup_core::hash::sha256_file(&output)?,
                 })
             );
             Ok(())

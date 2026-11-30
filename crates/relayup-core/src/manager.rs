@@ -162,14 +162,20 @@ impl UpdateManager {
             });
         }
 
-        let mut state = state::load_or_init(&self.work_root, self.device_id.clone())?;
-        if bundle.manifest.build < state.highest_build {
+        let mut state =
+            state::load_or_init(&self.work_root, &self.product, self.device_id.clone())?;
+        let highest_build = state
+            .products
+            .get(&self.product)
+            .map(|product| product.highest_build)
+            .unwrap_or(0);
+        if bundle.manifest.build < highest_build {
             return Err(Error::new(
                 ErrorCode::DowngradeRejected,
                 "check",
                 format!(
                     "candidate build {} is lower than the highest seen build {}",
-                    bundle.manifest.build, state.highest_build
+                    bundle.manifest.build, highest_build
                 ),
             ));
         }
@@ -195,8 +201,13 @@ impl UpdateManager {
                 checked: None,
             });
         }
+        let device_id = state
+            .products
+            .get(&self.product)
+            .map(|product| product.device_id.clone())
+            .unwrap_or_default();
         if !state::rollout_hit(
-            &state.device_id,
+            &device_id,
             &bundle.manifest.version,
             bundle.manifest.build,
             bundle.manifest.rollout,
@@ -204,6 +215,16 @@ impl UpdateManager {
             return Ok(CheckResult {
                 available: false,
                 reason: Some("device is outside the rollout bucket".to_string()),
+                checked: None,
+            });
+        }
+        if let Some(reason) = minimum_os_mismatch(
+            bundle.manifest.minimum_os.as_deref(),
+            &crate::platform::os_version(),
+        ) {
+            return Ok(CheckResult {
+                available: false,
+                reason: Some(reason),
                 checked: None,
             });
         }
@@ -221,7 +242,9 @@ impl UpdateManager {
 
         let update_id =
             journal::derive_update_id(&bundle.manifest.product, &bundle.raw, &bundle.signature);
-        state.highest_build = state.highest_build.max(bundle.manifest.build);
+        if let Some(product) = state.products.get_mut(&self.product) {
+            product.highest_build = product.highest_build.max(bundle.manifest.build);
+        }
         state::save(&self.work_root, &state)?;
 
         Ok(CheckResult {
@@ -439,4 +462,32 @@ fn architecture_matches(manifest: &Manifest) -> bool {
         };
         normalized == current
     })
+}
+
+fn minimum_os_mismatch(minimum: Option<&str>, current: &str) -> Option<String> {
+    let minimum = minimum.map(str::trim).filter(|value| !value.is_empty())?;
+    if crate::platform::version_at_least(current, minimum) {
+        return None;
+    }
+    Some(format!(
+        "manifest requires OS {minimum} or newer, current is {}",
+        if current.is_empty() {
+            "unknown"
+        } else {
+            current
+        }
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_os_gate_compares_numeric_versions() {
+        assert!(minimum_os_mismatch(Some("999.0"), "10.0.22631").is_some());
+        assert!(minimum_os_mismatch(Some("10.0"), "10.0.22631").is_none());
+        assert!(minimum_os_mismatch(Some("1.0"), "").is_some());
+        assert!(minimum_os_mismatch(None, "10.0").is_none());
+    }
 }

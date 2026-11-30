@@ -388,6 +388,27 @@ impl Fixture {
         journal::read(&self.journal_path()).unwrap()
     }
 
+    /// Windows keeps the relaunched executable locked until it exits. Tests
+    /// that update twice (or replace an already relaunched app) wait here so a
+    /// fast parallel run cannot race the process teardown.
+    fn wait_for_relaunched_child(&self) {
+        let child_pid = self.journal().child_pid;
+        if child_pid == 0 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && relayup_core::process::is_alive(child_pid as u32) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        #[cfg(windows)]
+        if relayup_core::process::is_alive(child_pid as u32) {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &child_pid.to_string(), "/F"])
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     /// Swap directory for one handoff. Its name carries the handoff nonce, so
     /// it is discovered by prefix instead of being reconstructed.
     fn transaction_dir(&self, update_id: &str) -> PathBuf {
@@ -499,6 +520,7 @@ fn health_failure_rolls_back_to_the_old_tree() {
     fixture.install_app("1.0.0");
     fixture.publish("2.0.0", 2);
     fixture.update("1.0.0", 1, "ready", 0, true, None);
+    fixture.wait_for_relaunched_child();
     assert_eq!(fixture.installed_version(), "2.0.0");
 
     let old_hash = sha256_tree(&fixture.install).unwrap();
@@ -871,6 +893,10 @@ fn update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror() {
         String::from_utf8_lossy(&first.stderr)
     );
     assert_eq!(fixture.journal().state, JournalState::Committed);
+
+    // Windows keeps the relaunched executable locked until it exits; give the
+    // health-ready demo app a moment before staging the second update.
+    fixture.wait_for_relaunched_child();
 
     let work2 = fixture.root.join("work2");
     fs::create_dir_all(&work2).unwrap();

@@ -14,8 +14,9 @@ const MAX_ATTEMPTS: u32 = 3;
 /// `signature_url` values are resolved against the manifest URL, matching the
 /// file provider's "safe relative path" rule. Absolute `https://` URLs are
 /// used as-is; absolute `http://` URLs are only accepted for localhost.
-/// Binary deltas are not implemented for HTTP: `stage_delta` keeps the trait
-/// default (`Ok(None)`), so every download falls back to the full artifact.
+/// Binary deltas use the same RLDP2 patch format as the file provider and are
+/// applied streaming; unavailable or mismatching patches fall back to the full
+/// artifact.
 pub struct HttpProvider {
     manifest_url: String,
     agent: ureq::Agent,
@@ -313,6 +314,73 @@ impl HttpProvider {
         }
         Ok(urls)
     }
+
+    fn stage_delta_from_http(
+        &self,
+        artifact: &Artifact,
+        base: &Path,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<Option<PathBuf>> {
+        if artifact.install_mode != InstallMode::File
+            || artifact.deltas.is_empty()
+            || !base.is_file()
+        {
+            return Ok(None);
+        }
+        let base_hash = match sha256_file(base) {
+            Ok(hash) => hash,
+            Err(_) => return Ok(None),
+        };
+        for (index, delta) in artifact.deltas.iter().enumerate() {
+            if !delta.format.is_empty() && delta.format != "rldp2" {
+                continue;
+            }
+            if delta.from_sha256 != base_hash || delta.to_sha256 != artifact.sha256 {
+                continue;
+            }
+            let url = match self.resolve(&delta.url) {
+                Ok(url) => url,
+                Err(_) => continue,
+            };
+            let patch_path = staging_root.join(format!("delta-{index}.rldp2"));
+            if self
+                .download(&url, &patch_path, delta.size, None, limits.max_bytes)
+                .is_err()
+            {
+                let _ = fs::remove_file(&patch_path);
+                continue;
+            }
+            let destination = staging_root.join("payload");
+            let _ = crate::fsutil::remove_any(&destination);
+            match crate::delta::apply_file(base, &patch_path, &destination, limits.max_bytes) {
+                Ok(()) => {
+                    let actual = sha256_file(&destination)?;
+                    if actual != artifact.sha256 {
+                        let _ = crate::fsutil::remove_any(&destination);
+                        let _ = fs::remove_file(&patch_path);
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let permissions = fs::metadata(&destination)?.permissions();
+                        fs::set_permissions(
+                            &destination,
+                            fs::Permissions::from_mode(permissions.mode() | 0o111),
+                        )?;
+                    }
+                    let _ = fs::remove_file(&patch_path);
+                    return Ok(Some(destination));
+                }
+                Err(_) => {
+                    let _ = crate::fsutil::remove_any(&destination);
+                    let _ = fs::remove_file(&patch_path);
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl UpdateProvider for HttpProvider {
@@ -366,6 +434,17 @@ impl UpdateProvider for HttpProvider {
             manifest,
             signature,
         })
+    }
+
+    fn stage_delta(
+        &self,
+        artifact: &Artifact,
+        base: &Path,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<Option<PathBuf>> {
+        fs::create_dir_all(staging_root)?;
+        self.stage_delta_from_http(artifact, base, staging_root, limits)
     }
 
     fn stage_artifact(

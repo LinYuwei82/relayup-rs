@@ -111,10 +111,9 @@ pub fn is_alive(pid: u32) -> bool {
     }
 }
 
-/// Best-effort process start identity. Full implementations use pidfd /
-/// proc_pidinfo / GetProcessTimes; the skeleton only needs a diagnostic hint.
-/// Windows returns an empty string, so PID-reuse protection is only meaningful
-/// on Linux/macOS.
+/// Best-effort process start identity used to detect PID reuse. Linux reads
+/// `/proc/<pid>/stat`, macOS uses `ps -o lstart`, Windows uses the process
+/// creation time from `GetProcessTimes`.
 pub fn start_id(pid: u32) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -141,10 +140,55 @@ pub fn start_id(pid: u32) -> String {
             _ => String::new(),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_start_id(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         String::new()
+    }
+}
+
+#[cfg(windows)]
+fn windows_start_id(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return String::new();
+        }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return String::new();
+        }
+        let value = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        value.to_string()
     }
 }
 
@@ -165,4 +209,24 @@ pub fn wait_for_exit(pid: u32, timeout: Duration) -> Result<()> {
         format!("process {pid} is still alive after {timeout:?}"),
     )
     .retryable())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_id_is_stable_for_a_live_process() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "3", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let first = start_id(child.id());
+        assert!(!first.is_empty(), "Windows start_id must not be empty");
+        assert_eq!(first, start_id(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

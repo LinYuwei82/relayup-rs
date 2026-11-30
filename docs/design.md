@@ -58,15 +58,15 @@
 | `health` | `relayup-core::health` | **已实现** | ready/failure 认证 IPC；macOS/Linux 用 Unix domain socket，Windows 用 named pipe。 |
 | `provider` | `relayup-core::provider` | **已实现** | `UpdateProvider` trait；`FileProvider` 与 `HttpProvider`（HTTPS、镜像回退、Range 续传、重试、大小上限）均可用。 |
 | `helper_protocol` | `relayup-core::helper` | **要** | helper protocol 2 已实现：Unix socket（`SO_PEERCRED`/`LOCAL_PEERCRED`）与 Windows named pipe（impersonation + SID 比对）。Windows 需由服务/计划任务以管理员身份启动，helper 自身也会拒绝非提权令牌。 |
-| `delta` / `binary_delta` | `relayup-core::delta` | **已实现（单文件）** | 自研有界 RLDP2 补丁：base/target 哈希、输出上限；只用于 `install_mode: "file"`。树级增量是独立实验模块（`tree_delta.rs` + example），未接入更新路径，生产路径回退全量。 |
+| `delta` / `binary_delta` | `relayup-core::delta` | **已实现（单文件，流式）** | 自研有界 RLDP2 补丁：base/target 哈希、输出上限；`create_file` / `apply_file` 按块读写，不把基文件或目标整体读入内存；`FileProvider` 与 `HttpProvider` 均实现 `stage_delta`。只用于 `install_mode: "file"`。树级增量是独立实验模块（`tree_delta.rs` + example），未接入更新路径，生产路径回退全量。 |
 | `archive` | `relayup-core::archive` | **已实现（tar/tar.gz）** | 受控解包，拒绝链接与越界路径，限制 `expanded_size` 与文件数；zip 返回 `Unsupported`。 |
 | installer UI / `webview_ui` | 不实现 | **不在范围** | UI 属于宿主关注点；框架只暴露状态与事件。 |
 | `bootstrap` | `relayup-boot` | **已实现（最小）** | 监督应用、早期退出后恢复 journal、`--recover-pending` 扫描未完成 handoff；稳定 bootstrapper 不在范围内。 |
 | `self_update` | 不实现 | **不在范围** | 更新器自更新不做，接口也不承诺。 |
 | `auto_check` | `relayup-core::scheduler` | **已实现** | `AutoCheckScheduler`：interval + jitter + check-on-start，CLI 通过 `--repeat-seconds` 使用。 |
 | `lock` | `relayup-core::lock` | **要（最小）** | `fs2` 排他锁，保证同一 work root 只有一个 updater。 |
-| `process` | `relayup-core::process` | **要（最小）** | 脱离父进程启动、PID 存活检查；start-id 在生产实现中用于防 PID 复用，当前 Linux/macOS 有值，Windows 返回空字符串。 |
-| `platform_info` | 最小实现 | **部分** | 只做版本比较与架构过滤；最低系统版本当前不强制。 |
+| `process` | `relayup-core::process` | **要（最小）** | 脱离父进程启动、PID 存活检查；start-id 用于防 PID 复用：Linux 读 `/proc/<pid>/stat`、macOS 用 `ps -o lstart`、Windows 用 `GetProcessTimes` 的创建时间。 |
+| `platform_info` | 最小实现 | **已实现** | 当前系统版本获取与数字点分比较；`minimum_os` 在 check 中强制执行，当前版本不可读时按不满足处理；架构过滤同时生效。 |
 | `platform_signature` | `relayup-core::platform` | **部分** | macOS：`codesign --verify --deep --strict` + `spctl`。Windows：`WinVerifyTrust` Authenticode（离线链校验，未签名/不受信返回 `verified:false` 而不是硬失败）。仍只是附加信任信号，信任锚是清单 Ed25519 + 产物 SHA-256。 |
 | `sha256` / `mini_json` | `hash` / `serde_json` | **要** | 目录树哈希、文件哈希、SHA-256 hex；JSON 用 serde，不做自定义极简 JSON。 |
 | C ABI / Rust bindings | `relayup-ffi` | **已实现（最小）** | `relayup_rs_check_file_feed` / `relayup_rs_version` / `relayup_rs_free_string` 与 `include/relayup.h`，只覆盖 check。 |
@@ -120,7 +120,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 - `version` + `build`：版本比较以 `build` 为主，`version` 用于展示/语义比较。
 - `channel`：空表示对所有渠道可见；非空必须与宿主渠道一致。
 - `rollout`：0–100；按 `sha256(device_id|version|build)` 稳定分桶，未命中视为无更新。实现取十六进制摘要前 8 个字符解析为 `u32` 再 `% 100`，与 C++ 主线 `rollout_bucket` 一致；`2^32 % 100 = 96`，桶偏差约 2.3e-8。共享测试向量见 `crates/relayup-core/tests/vectors/rollout_buckets.json`。
-- `minimum_os` / `architectures`：当前只执行架构过滤，最低系统版本保留字段。
+- `minimum_os` / `architectures`：两者都执行。`minimum_os` 按数字点分组件与当前系统版本比较：macOS 取 `kern.osproductversion`，Linux 优先 `/etc/os-release` 的 `VERSION_ID`、回退内核版本，Windows 用 `RtlGetVersion`；不满足或当前版本不可读时返回不可用。非数字字符会被忽略。
 - `release_notes` / `release_notes_url`：透传给宿主。
 - `key_id`：选择可信公钥的提示，不是信任来源。
 - `signature_url` / `signature`：detached 签名文件或内嵌签名；二者都有时优先内嵌。
@@ -128,7 +128,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 - `artifact.sha256`：文件模式是文件 SHA-256；tree 模式是目录树哈希（见 3.4）。
 - `artifact.install_mode`：`tree`（默认）或 `file`。
 - `artifact.mirrors`：HTTP provider 的回退镜像，按顺序尝试。
-- `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；哈希不匹配、补丁不可用或 `install_mode: "tree"` 时回退全量 `artifact.url`。当前仅 `FileProvider` 实现 `stage_delta`；`HttpProvider` 未覆盖该 trait 方法（默认 `Ok(None)`），所以 HTTP/HTTPS feed 一律回退全量。
+- `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；哈希不匹配、补丁不可用或 `install_mode: "tree"` 时回退全量 `artifact.url`。`FileProvider` 与 `HttpProvider` 都实现 `stage_delta`：HTTP 下载补丁后调用 `delta::apply_file` 流式应用，并再次核对目标 SHA-256。
 - `artifact.archive` / `expanded_size`：`archive=true` 仅支持 tar / tar.gz / `.tgz` 的受控解包，`expanded_size` 用于解包上限；zip 返回 `Unsupported`。HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持。
 
 ### 3.2 签名方案
@@ -191,7 +191,7 @@ SHA256("relayup-rs/update-id/v1"
 
 journal 只描述已签名更新和恢复状态，**不保存** `install_root`、staging/backup 路径或启动参数；这些来自可信 `ApplyPolicy`。因此篡改 journal 路径不能扩大写权限。
 
-- **状态文件**：`<work_root>/update-state.json` 只保存 `device_id` 与 `highest_build`，不带 product；设备身份、rollout 分桶和防降级记忆都按 work root 共享。复用同一 work root 会共享这两项，换 work root 会重新生成 device_id（rollout 分桶随之变化）并重置 highest_build。`highest_build` 只在更新真正判定为 available 后写入。
+- **状态文件**：`<work_root>/update-state.json` 的 `products` 下按 product 分别保存 `device_id` 与 `highest_build`；旧格式（顶层 `device_id`/`highest_build`）加载时迁移到当前 product。设备身份、rollout 分桶和防降级记忆因此按 product 隔离；换 work root 仍会重新生成 device_id 并重置该 work root 下的记忆。`highest_build` 只在更新真正判定为 available 后写入。
 
 ### 4.2 状态
 
@@ -288,7 +288,7 @@ Windows 的额外约束：
 - 更新器放在 `%LOCALAPPDATA%\<Vendor>\<Product>\updater\<version>\`，不放进安装目录。
 - 宿主若把 updater 放进 “退出即杀” 的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job。
 - 文件被占用时进入 `rollback_pending`，下次恢复重试，不强杀业务应用。
-- `process::start_id` 在 Windows 返回空字符串；恢复时只按 PID 判断存活，没有启动时间校验，PID 复用防护目前只在 Linux/macOS 有实际值。
+- `process::start_id` 在 Windows 使用 `GetProcessTimes` 的创建时间（FILETIME 转 u64），Linux/macOS/Windows 三平台都有实际值；恢复时同时比对 PID 与启动时间。
 
 ---
 
@@ -369,14 +369,14 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：45 个 core 单元测试、6 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 69 个全部通过。
+- `cargo test --workspace`：54 个 core 单元测试、8 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 80 个全部通过。新增覆盖包括 HTTP 增量 staging、`minimum_os` 拒绝、product 维度状态迁移与流式 `create_file`/`apply_file`。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
 - `cargo test --workspace`：真机基线为 38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
-- 新增树级 delta、4 个绝对 URL 单测、2 个绝对 URL e2e 与 2 个 Windows helper 配置测试后，GitHub Actions `windows-latest`（提交 `9290e7b`，run 46448308065）实测 **48 core + 5 HTTP + 15 e2e + 3 FFI = 71 项全部通过**。
+- 当前工作树（基于 `529ffee`）在 12600K 真机 `cargo test --workspace` 实测 **58 core + 7 HTTP + 15 e2e + 3 FFI = 83 项全部通过**；此前 `9290e7b` 的 CI 基线为 71 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
@@ -397,7 +397,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：**68 项全部通过**（`9290e7b` CI 实测 44 core + 6 HTTP + 15 e2e + 3 FFI；含 `http_file_payload_is_marked_executable`、4 个绝对 URL 单元测试与 2 个绝对 URL e2e）。
+- `cargo test --workspace`：`9290e7b` 为 **68 项全部通过**（44 core + 6 HTTP + 15 e2e + 3 FFI）；当前工作树新增 HTTP 增量、`minimum_os`、product 状态与流式 delta 用例后的 Linux 计数待流水线刷新。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。
