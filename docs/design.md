@@ -121,7 +121,7 @@ crates/relayup-cli/   CLI 三个 bin：
 - `release_notes` / `release_notes_url`：透传给宿主。
 - `key_id`：选择可信公钥的提示，不是信任来源。
 - `signature_url` / `signature`：detached 签名文件或内嵌签名；二者都有时优先内嵌。
-- `artifact.url`：`file` provider 下是 feed 根目录内的安全相对路径。
+- `artifact.url`：`file` provider 下是 feed 根目录内的安全相对路径；HTTP provider 下相对路径按清单 URL 解析，绝对 `https://` 直接使用，绝对 `http://` 仅允许 `localhost` / `127.0.0.1`，其他主机报 `InvalidManifest`。`signature_url` 走同一解析规则。
 - `artifact.sha256`：文件模式是文件 SHA-256；tree 模式是目录树哈希（见 3.4）。
 - `artifact.install_mode`：`tree`（默认）或 `file`。
 - `artifact.mirrors` / `expanded_size` / `deltas`：本期解析但忽略；`archive=true` 返回 `Unsupported`。
@@ -355,12 +355,12 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：36 个 core 单元测试、6 个 HTTP 集成测试、12 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断）、3 个 FFI 测试，共 57 个全部通过。
+- `cargo test --workspace`：40 个 core 单元测试、6 个 HTTP 集成测试、12 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断）、3 个 FFI 测试，共 61 个全部通过。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。此后新增 4 个 HTTP provider 的绝对 URL 单元测试（平台无关），尚未在 Windows 重跑；重跑后应为 62。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
@@ -379,7 +379,7 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：**55 项全部通过**。此后新增的 `http_file_payload_is_marked_executable` 是 Unix-only 测试，尚未在 Linux 重跑（重跑后应为 56）。
+- `cargo test --workspace`：**60 项全部通过**（含 `http_file_payload_is_marked_executable` 与 4 个绝对 URL 单元测试）。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。
@@ -395,3 +395,75 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 - 完整链路：相对 `artifact.url` 的清单 + detached Ed25519 签名；`relayup check` 识别 `2.0.0+2`，`relayup update --wait` 经 HTTPS 下载 4,467,600 字节、暂存、换入、重启演示应用并收到健康握手，journal `state=committed`、`health_passed=true`，安装文件 SHA-256 与清单一致。改用 `--health-mode failure` 后 `state=rolled_back`、`health_passed=false`，安装实体恢复为旧版。
 - 过程中发现并修复：HTTP provider 下载的 file payload 在 Unix 上是 0644，换入后重启报 `Permission denied (os error 13)`；`stage_from_http` 现在补齐执行位（`mode | 0o111`），并新增 `http_file_payload_is_marked_executable` 测试。
 - 清理：测试结束后删除 `relayup-test/` 下全部 6 个对象，前缀列表为 0，对应 URL 返回 404。
+
+### 8.5 缓存层与 CDN 验证清单
+
+**策略结论**
+
+- 验证环境用 Debian 上的本地带缓存反向代理（nginx `proxy_cache`），仅用于验证缓存语义，不是上线方案。
+- 生产应使用阿里云 CDN 加速域名回源 `xiaotu-update-sz` 桶。**不要用 ECS 自建缓存代理**：公网带宽小、单点故障，会拖慢站点。
+- 事实澄清：`xiaotu.online` 是 ECS 站点；`dl.xiaotu.online` 是 OSS 直连（CNAME 到 `xiaotu-update-sz.oss-cn-shenzhen.aliyuncs.com`），当前前面没有 CDN。
+
+**本地代理实测（2026-11-30，Debian 13，nginx 1.26.3）**
+
+- 方式：普通用户解包 Debian nginx 包运行，监听 `127.0.0.1:18080`，回源 `https://dl.xiaotu.online`（`proxy_ssl_server_name on`），`proxy_cache_valid 200 20s`，响应加 `X-Cache: $upstream_cache_status`；测试对象仍在 `relayup-test/` 隔离前缀。
+- 命中/回源：同一对象连续两次 GET，`X-Cache: MISS` → `HIT`，两次 SHA-256 相同。
+- 过期：缓存 v1 后回源覆盖为 v2；20 s 内仍 `HIT` 且返回 v1，21 s 后 `EXPIRED` 且返回 v2。
+- Range：完整对象预热后，`bytes=0-1048575` 与 `bytes=1048576-` 均 `206` 且 `X-Cache: HIT`，`Content-Range` 正确，两段拼接 SHA-256 与源文件一致。
+- 断点续传：`curl --limit-rate 200k --max-time 2` 中断在 481472 字节，`curl -C -` 返回 `206`、`Content-Range: bytes 481472-12582911/12582912`，最终哈希一致。
+- 更新器链路：`--feed http://127.0.0.1:18080/relayup-test/cdn/manifest.json`（清单内相对 `artifact.url` 经本地 http 解析）完成 check → 下载 43,620,368 字节 → 替换 → 健康握手 → `committed`，`health_passed=true`，安装哈希与清单一致；`--health-mode failure` 到达 `rolled_back`。
+- 说明：nginx 未额外输出 `Age`，命中判断使用 `X-Cache`；以上均为**本地缓存代理**，不代表阿里云 CDN 行为。
+
+**CDN 配好后的验证清单（每项含判定标准）**
+
+1. **缓存命中与回源**：对同一 URL 连续 GET 两次。通过：首次 `X-Cache: MISS`（或 `Age` 缺失），第二次 `X-Cache: HIT` 且 `Age` 增长，两次 body SHA-256 相同。不通过：第二次仍 MISS，或内容/长度不同。
+2. **过期回源**：TTL 设短（如 20 s），预热后回源覆盖对象。通过：TTL 内返回旧内容且 HIT，超过 TTL 后 MISS/EXPIRED 并返回新内容。不通过：TTL 后仍是旧内容，或未过期就返回新内容（除非主动 purge）。
+3. **Range 透传**：先完整 GET 预热，再 `curl -r 0-1048575` 与 `-r 1048576-`。通过：两者均 `206`，`Content-Range` 的起始/结束/总长正确，拼接 SHA-256 与源文件一致。不通过：返回 `200` 全量、`Content-Range` 错误、拼接哈希不符。
+4. **断点续传**：`curl --limit-rate ... --max-time ...` 制造部分文件，再 `curl -C -`。通过：续传返回 `206` 且 `Content-Range` 从已有偏移开始，最终哈希一致。不通过：回 `200` 重下、`416`、或哈希不符。
+5. **更新器全链路**：用 CDN 域名作为 `--feed`，跑 check → 下载 → 替换 → 健康握手 → commit；再用 `--health-mode failure` 跑一次。通过：前者 `state=committed`、`health_passed=true`、安装哈希等于清单；后者 `state=rolled_back`。不通过：回滚失败、哈希不符、健康超时。
+6. **5xx / 超时重试**：在边缘或源站制造 503，或指向不可达端口。通过：恰好 3 次尝试（退避约 100/200 ms），最终错误 `retryable=true`；连接超时按 10 s/次。不通过：不重试、重试次数不对、把 4xx 当可重试。注：生产 OSS 的 5xx 未主动诱导，5xx 重试目前只有本地故障注入证据。
+
+**照单执行（本地缓存代理示例）**
+
+```bash
+# Debian，普通用户即可
+mkdir -p /tmp/relayup-proxy/pkg && cd /tmp/relayup-proxy/pkg
+apt-get download nginx
+dpkg-deb -x nginx_*.deb /tmp/relayup-proxy/root
+mkdir -p /tmp/relayup-proxy/tmp/{client,proxy,fastcgi,uwsgi,scgi} /tmp/relayup-proxy/cache
+cat > /tmp/relayup-proxy/nginx.conf <<'EOF'
+worker_processes 1;
+pid /tmp/relayup-proxy/nginx.pid;
+error_log /tmp/relayup-proxy/error.log notice;
+events { worker_connections 256; }
+http {
+  access_log /tmp/relayup-proxy/access.log;
+  client_body_temp_path /tmp/relayup-proxy/tmp/client;
+  proxy_temp_path /tmp/relayup-proxy/tmp/proxy;
+  fastcgi_temp_path /tmp/relayup-proxy/tmp/fastcgi;
+  uwsgi_temp_path /tmp/relayup-proxy/tmp/uwsgi;
+  scgi_temp_path /tmp/relayup-proxy/tmp/scgi;
+  proxy_cache_path /tmp/relayup-proxy/cache levels=1:2 keys_zone=relayup:10m
+                   inactive=120s max_size=512m use_temp_path=off;
+  server {
+    listen 127.0.0.1:18080;
+    location / {
+      proxy_pass https://dl.xiaotu.online;
+      proxy_ssl_server_name on;
+      proxy_ssl_name dl.xiaotu.online;
+      proxy_set_header Host dl.xiaotu.online;
+      proxy_set_header Accept-Encoding "";
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_cache relayup;
+      proxy_cache_key "$request_method$host$request_uri";
+      proxy_cache_valid 200 20s;
+      proxy_ignore_headers Cache-Control Expires Set-Cookie Vary;
+      add_header X-Cache $upstream_cache_status always;
+    }
+  }
+}
+EOF
+/tmp/relayup-proxy/root/usr/sbin/nginx -p /tmp/relayup-proxy -c /tmp/relayup-proxy/nginx.conf
+# 之后按上面 1–6 用 curl / relayup 指向 http://127.0.0.1:18080/...
+```
