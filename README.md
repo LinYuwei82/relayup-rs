@@ -154,7 +154,7 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
 | macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 69 项全绿；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 71 项全绿（`9290e7b`；含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 71 项全绿（`9290e7b`；含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（`529ffee`：正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效，`cargo build` 通过） |
 | Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 68 项全绿（`9290e7b`；真机此前 60 项）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
@@ -173,7 +173,7 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 - Linux root 提权下的安装矩阵未覆盖；Windows 只在普通提权令牌 + `Program Files` 场景实测。
 - helper 从 SSH 会话启动会随会话退出，需要服务或计划任务托管（托管形态本身不在范围内）。
-- `HelperConfig` 属主默认强制：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；开发测试可用 `relayup-helper serve --allow-insecure-config-owner` 显式绕过（启动时打印警告）。Unix 仍拒绝 group/other 可写文件。
+- `HelperConfig` 属主默认强制：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；开发测试可用 `relayup-helper serve --allow-insecure-config-owner` 显式绕过（启动时打印警告）。Unix 仍拒绝 group/other 可写文件。已在 12600K 真机验证：Administrators 属主完成真实更新并 `committed`，当前用户属主被接受，`BUILTIN\Users` 属主被 `PermissionDenied` 拒绝，测试开关可启动并打印警告。
 - Unix 的 `HelperConfig` 必须显式配置 `allowed_uid`（Windows 对应 `allowed_account`），否则启动校验失败。
 - `minimum_os` 只解析不执行：check 实际只做架构过滤，不会因为清单里的最低系统版本拒绝更新。
 - 设备身份与防降级状态按 work root 共享：`update-state.json` 只有 `device_id` 和 `highest_build`，不带 product；复用同一 work root 会共享两者，换 work root 会重新生成 device_id（rollout 分桶随之变化）并重置 highest_build。

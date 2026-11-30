@@ -262,7 +262,7 @@ applied / health_wait / health_passed 失败
 要点：
 
 - helper 不接受请求中的任意执行路径；`install_root`、`relaunch_exe`、公钥全部来自 root/Administrator 所有的 `HelperConfig`。
-- `HelperConfig::load` 默认强制属主：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；Unix 仍拒绝 group/other 可写（`mode & 0o022`）。开发/测试可显式使用 `relayup-helper serve --allow-insecure-config-owner`（或 `HelperConfig::load_with_owner_check(path, false)`）绕过属主校验，绕过时启动打印警告。
+- `HelperConfig::load` 默认强制属主：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；Unix 仍拒绝 group/other 可写（`mode & 0o022`）。开发/测试可显式使用 `relayup-helper serve --allow-insecure-config-owner`（或 `HelperConfig::load_with_owner_check(path, false)`）绕过属主校验，绕过时启动打印警告。12600K 真机结果见 §8.2。
 - `HelperConfig` 在 Unix 必须显式配置 `allowed_uid`，在 Windows 必须配置 `allowed_account` 且 `socket_path` 为 `\\.\pipe\...`；缺失即拒绝启动。
 - 请求只携带更新实体（journal）和 payload 引用；helper 复制到自己的事务目录后重新校验，避免用户可写 staging 直接 rename 到系统目录。
 - 平台形态：
@@ -389,6 +389,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
   - 测试用自签名证书与临时产物在验证后已删除，未留在机器上。
 - 非提权 helper（真机）：以 Medium 完整性级别启动 `relayup-helper serve`，被拒绝服务并返回 `PermissionDenied`，不是静默退出。
 - `Program Files` 安装（真机）：安装到 `C:\Program Files\...`，由提权 helper 接收中等完整性客户端的 named pipe 请求，journal 到达 `committed`；安装目录 ACL 保持，Windows Defender 事件日志无相关拦截或静默回滚记录。
+- HelperConfig 属主校验（真机，提交 `529ffee`）：`cargo build --workspace` 在 MSVC 下通过；配置属主为 `BUILTIN\Administrators` 时不带测试开关启动 helper，经 named pipe 完成真实更新，journal `committed`、`health_passed=true`，安装文件哈希与 feed 一致，新版本重启标记 `9.9.9` / `99`；属主改为 `I5-12600K\pc` 时 helper 正常启动（当前提权用户分支）；改为 `BUILTIN\Users`（`S-1-5-32-545`）时 helper 退出码 1 并返回 `PermissionDenied`；同配置加 `--allow-insecure-config-owner` 可启动并打印警告。验证后属主已恢复为 `BUILTIN\Administrators`。
 - 仍需服务托管：helper 从 SSH 会话直接启动会随会话退出；实际部署需 Windows 服务或“最高权限”计划任务。
 - 仍未实测：真实 CA 代码签名证书、真实 root 提权。
 - 不在范围内：Windows 服务安装/服务包装本身、macOS 公证、zip、更新器自更新；树级增量仅保留实验模块，不接入更新路径。
