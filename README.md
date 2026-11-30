@@ -1,5 +1,7 @@
 # relayup-rs
 
+> **定位：探索项目，不追求生产特性。** 主线是 C++ 的 [relayup](https://github.com/LinYuwei82/relayup)；本仓库是它的**设计验证场**——增量更新、签名模型这类高风险方案先在这里用 Rust 快速试错，验证过的语义再回到主线。当前代码用于验证机制与语义，**不是生产组件**，请勿直接部署到生产环境。
+
 纯 Rust 的跨平台事务型更新框架：**检查 → 校验 → 暂存 → 同卷换入 → 健康握手 → 提交或自动回滚**，全过程有持久化 journal，可在进程被杀、断电或健康检查失败后恢复。
 
 ## 它是什么
@@ -14,14 +16,14 @@
 
 ## 与 relayup 的关系
 
-[relayup](https://github.com/LinYuwei82/relayup) 是同一套更新语义的 C++23 实现；relayup-rs 用 Rust 重写核心链路，目标是**语义对齐、可对照**：
+主线实现是 C++23 的 [relayup](https://github.com/LinYuwei82/relayup)；relayup-rs 是探索与验证分支，用 Rust 复刻核心链路，目标是**语义对齐、可对照、可快速试错**：
 
 - 清单同为 schema 1（`product` / `version` / `build` / `channel` / `rollout` / `artifact` / `signature_url`）。
 - journal 状态机一致：`staged → swapped → health_pending → health_passed → committed`，失败进入 `rollback_pending → rolled_back`，`committed` / `rolled_back` 为终态。
 - 健康握手沿用同一套 env + 本地 IPC + nonce/update_id/build/pid 身份校验；helper protocol 也对齐到 2。
 - 清单极简 JSON 与 journal 字段可直接并排比较，便于两套实现互相验证。
 
-差异：relayup-rs 目前只覆盖核心更新链路，安装器 UI、稳定 bootstrapper、更新器自更新等仍在路线图上。
+差异：relayup-rs 只覆盖核心更新链路；安装器 UI、稳定 bootstrapper 等产品化能力不在探索范围内，由 C++ 主线承担。
 
 ## 快速上手（macOS / Linux）
 
@@ -148,23 +150,25 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 | Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机） | 60 项全绿；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
-**明确未验证 / 未实现的部分：**
+**不在范围内（探索项目明确不追的生产特性）：**
 
-- 生产 CDN 边缘缓存尚未接入：`dl.xiaotu.online` 当前是 OSS 直连（CNAME 到 `xiaotu-update-sz.oss-cn-shenzhen.aliyuncs.com`），前面没有 CDN。已在 Debian 上用本地 nginx 缓存代理验证命中/过期/Range/续传/完整链路，生产 CDN 配好后需按 [design.md 8.5](docs/design.md#85-缓存层与-cdn-验证清单) 的清单复验。
-- 生产 OSS 的 5xx 未能主动诱导；5xx 重试（3 次，100/200 ms 退避）用本地故障注入验证，公网侧验证的是连接超时与 404。
-- 真实 CA 代码签名证书（Authenticode 只用自签根导入受信验证过逻辑）。
-- Windows 服务安装/服务包装未做；helper 从 SSH 会话启动会随会话退出，需服务或计划任务托管。
+- Windows 服务安装/服务包装、Linux systemd 托管：产品化部署形态由 C++ 主线负责。
+- `archive: true` 只支持 tar / tar.gz，zip 解包不做。
+- 树级二进制增量：树更新回退全量，只保留单文件 delta 作为验证对象。
+- 更新器自更新。
+- 真实 CA 代码签名证书与 macOS 公证：生产分发与信任链流程不在探索范围（Authenticode 已用自签根验证逻辑）。
+- 生产 CDN 接入与生产 OSS 5xx 演练：生产环境验证由主线承担；本地 nginx 与故障注入已覆盖缓存、Range、续传和重试机制。
+
+**仍待验证的已知边界：**
+
 - Linux root 提权下的安装矩阵未覆盖；Windows 只在普通提权令牌 + `Program Files` 场景实测。
-- macOS 公证（notarization）没有纳入 CI。
-- `archive: true` 只支持 tar / tar.gz；zip 返回 `Unsupported`。
-- 树级二进制增量未实现（单文件 delta 可用，树更新回退全量）。
-- 更新器自更新未实现。
+- helper 从 SSH 会话启动会随会话退出，需要服务或计划任务托管（托管形态本身不在范围内）。
 
 ## 里程碑
 
 - **M0**：workspace、本地 file feed、Ed25519 清单签名、tree/file 全量事务、健康握手、回滚、崩溃恢复、CLI、macOS e2e。
 - **M1**：HTTP provider（HTTPS、镜像回退、Range 续传、重试、大小上限）、定时检查（interval + jitter）。
-- **M2**：受控 tar/tar.gz 解包（`expanded_size`、拒绝链接/越界）、RLDP2 单文件 delta；zip 与树级增量未做。
+- **M2**：受控 tar/tar.gz 解包（`expanded_size`、拒绝链接/越界）、RLDP2 单文件 delta；zip 与树级增量不在范围内。
 - **M3**：Unix socket 与 Windows named pipe 两种特权 helper、`relayup-boot` 监督与 `--recover-pending`、macOS codesign/spctl、Windows Authenticode。
 - **M4**：`UpdateEvent`（console/jsonl）、`mandatory`/channel/rollout 输出、最小 C ABI（`include/relayup.h`，仅 check）。
 
@@ -180,7 +184,7 @@ docs/design.md        设计、状态机、安全边界与验证基线
 
 ## CI 与发布
 
-- CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；使用稳定版 Rust，MSRV 为 **1.88**。
+- CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试。
 - Release（`.github/workflows/release.yml`）：push `v*` tag 触发三平台构建，打包五个二进制、`include/relayup.h`、README 与许可证，生成 `SHA256SUMS.txt` 并创建 GitHub Release；发行说明取自 `docs/release-notes/<tag>.md`。
 - 首个正式版本为 `v0.1.0`：
 
