@@ -361,6 +361,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
 - `cargo test --workspace`：43 个 core 单元测试、6 个 HTTP 集成测试、14 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 66 个全部通过。
+- **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 
 ### 8.2 Windows 真机验证基线
 

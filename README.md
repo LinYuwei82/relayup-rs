@@ -154,6 +154,8 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 | Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 65 项全绿（真机此前 60 项）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
+**CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
+
 **不在范围内（探索项目明确不追的生产特性）：**
 
 - Windows 服务安装/服务包装、Linux systemd 托管：产品化部署形态由 C++ 主线负责。
