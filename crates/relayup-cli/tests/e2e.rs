@@ -1,10 +1,16 @@
-use relayup_core::hash::sha256_tree;
+use relayup_core::hash::{sha256_bytes, sha256_tree};
 use relayup_core::journal::{self, Journal, JournalState};
 use relayup_core::process;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 fn relayup() -> PathBuf {
@@ -906,4 +912,201 @@ fn update_emits_ordered_jsonl_events() {
         cursor += position + 1;
     }
     assert_eq!(fixture.journal().state, JournalState::Committed);
+}
+
+fn http_feed(fixture: &Fixture, artifact_url: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let payload = fs::read(demo_app()).unwrap();
+    let manifest = json!({
+        "schema": 1,
+        "product": "demo",
+        "version": "2.0.0",
+        "build": 2,
+        "channel": "stable",
+        "rollout": 100,
+        "key_id": "test-key",
+        "signature_url": "manifest.sig",
+        "artifact": {
+            "url": artifact_url,
+            "size": payload.len(),
+            "sha256": sha256_bytes(&payload),
+            "install_mode": "file"
+        }
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let dir = fixture.root.join("http-feed");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest_path = dir.join("manifest.json");
+    fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let signature_path = dir.join("manifest.sig");
+    run_ok(Command::new(relayup()).args([
+        "sign",
+        "--key",
+        fixture.root.join("keys/release.secret").to_str().unwrap(),
+        "--input",
+        manifest_path.to_str().unwrap(),
+        "--output",
+        signature_path.to_str().unwrap(),
+    ]));
+    (manifest_bytes, fs::read(signature_path).unwrap(), payload)
+}
+
+fn update_command_with_feed(fixture: &Fixture, feed: &str) -> Command {
+    let mut command = Command::new(relayup());
+    command
+        .arg("update")
+        .args(["--product", "demo"])
+        .args(["--work-root", fixture.work.to_str().unwrap()])
+        .args(["--public-key", &fixture.spec])
+        .args(["--feed", feed])
+        .args(["--current-version", "1.0.0"])
+        .args(["--current-build", "1"])
+        .args(["--install-root", fixture.install.to_str().unwrap()])
+        .args(["--relaunch-exe", "demo-app"])
+        .args(["--updater", updater().to_str().unwrap()])
+        .args(["--health-timeout-ms", "3000"])
+        .args(["--health-grace-ms", "5000"])
+        .args(["--wait", "--wait-timeout-ms", "60000"]);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    command
+}
+
+struct HttpServer {
+    base: String,
+    hits: Arc<Mutex<Vec<String>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl HttpServer {
+    fn start(listener: TcpListener, routes: HashMap<String, Vec<u8>>) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let recorded = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => serve_http(stream, &routes, &recorded),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base,
+            hits,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn path_hits(&self, path: &str) -> usize {
+        self.hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit.as_str() == path)
+            .count()
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_http(mut stream: TcpStream, routes: &HashMap<String, Vec<u8>>, hits: &Mutex<Vec<String>>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+        return;
+    }
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap()
+        .to_string();
+    hits.lock().unwrap().push(path.clone());
+    let (status, reason, body): (u16, &str, &[u8]) = match routes.get(&path) {
+        Some(body) => (200, "OK", body.as_slice()),
+        None => (404, "Not Found", b"not found"),
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+#[test]
+fn absolute_http_url_completes_the_full_update_chain() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let artifact_url = format!("{base}/payload");
+    let (manifest, signature, payload) = http_feed(&fixture, &artifact_url);
+
+    let mut routes = HashMap::new();
+    routes.insert("/manifest.json".to_string(), manifest);
+    routes.insert("/manifest.sig".to_string(), signature);
+    routes.insert("/payload".to_string(), payload.clone());
+    let server = HttpServer::start(listener, routes);
+
+    let feed = format!("{}/manifest.json", server.base);
+    let mut command = update_command_with_feed(&fixture, &feed);
+    run_ok(&mut command);
+
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert!(journal.health_passed);
+    assert_eq!(fs::read(fixture.install.join("demo-app")).unwrap(), payload);
+    assert_eq!(server.path_hits("/payload"), 1);
+}
+
+#[test]
+fn non_localhost_absolute_http_url_is_rejected_before_download() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (manifest, signature, _payload) = http_feed(&fixture, "http://example.com/payload");
+
+    let mut routes = HashMap::new();
+    routes.insert("/manifest.json".to_string(), manifest);
+    routes.insert("/manifest.sig".to_string(), signature);
+    let server = HttpServer::start(listener, routes);
+
+    let feed = format!("{}/manifest.json", server.base);
+    let mut command = update_command_with_feed(&fixture, &feed);
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "unsafe URL must be rejected");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "InvalidManifest");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("localhost or 127.0.0.1"),
+        "{}",
+        error["message"]
+    );
+    assert_eq!(server.path_hits("/manifest.json"), 1);
+    assert_eq!(server.path_hits("/payload"), 0, "must fail before download");
 }
