@@ -15,6 +15,8 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Trusted helper configuration. In a real deployment this file is owned by
 /// root/Administrator and is never derived from a journal or a client request.
+/// `load` only rejects group/other-writable files on Unix; ownership of the
+/// file itself is a deployment responsibility and is not verified here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelperConfig {
     #[serde(default = "default_schema")]

@@ -65,7 +65,7 @@
 | `self_update` | 不实现 | **不在范围** | 更新器自更新不做，接口也不承诺。 |
 | `auto_check` | `relayup-core::scheduler` | **已实现** | `AutoCheckScheduler`：interval + jitter + check-on-start，CLI 通过 `--repeat-seconds` 使用。 |
 | `lock` | `relayup-core::lock` | **要（最小）** | `fs2` 排他锁，保证同一 work root 只有一个 updater。 |
-| `process` | `relayup-core::process` | **要（最小）** | 脱离父进程启动、PID 存活检查；start-id 在生产实现中用于防 PID 复用。 |
+| `process` | `relayup-core::process` | **要（最小）** | 脱离父进程启动、PID 存活检查；start-id 在生产实现中用于防 PID 复用，当前 Linux/macOS 有值，Windows 返回空字符串。 |
 | `platform_info` | 最小实现 | **部分** | 只做版本比较与架构过滤；最低系统版本当前不强制。 |
 | `platform_signature` | `relayup-core::platform` | **部分** | macOS：`codesign --verify --deep --strict` + `spctl`。Windows：`WinVerifyTrust` Authenticode（离线链校验，未签名/不受信返回 `verified:false` 而不是硬失败）。仍只是附加信任信号，信任锚是清单 Ed25519 + 产物 SHA-256。 |
 | `sha256` / `mini_json` | `hash` / `serde_json` | **要** | 目录树哈希、文件哈希、SHA-256 hex；JSON 用 serde，不做自定义极简 JSON。 |
@@ -119,7 +119,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 
 - `version` + `build`：版本比较以 `build` 为主，`version` 用于展示/语义比较。
 - `channel`：空表示对所有渠道可见；非空必须与宿主渠道一致。
-- `rollout`：0–100；按 `sha256(device_id|version|build)` 稳定分桶，未命中视为无更新。
+- `rollout`：0–100；按 `sha256(device_id|version|build)` 稳定分桶，未命中视为无更新。实现取十六进制摘要前 8 个字符解析为 `u32` 再 `% 100`，与 C++ 主线 `rollout_bucket` 一致；`2^32 % 100 = 96`，桶偏差约 2.3e-8。共享测试向量见 `crates/relayup-core/tests/vectors/rollout_buckets.json`。
 - `minimum_os` / `architectures`：当前只执行架构过滤，最低系统版本保留字段。
 - `release_notes` / `release_notes_url`：透传给宿主。
 - `key_id`：选择可信公钥的提示，不是信任来源。
@@ -128,7 +128,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 - `artifact.sha256`：文件模式是文件 SHA-256；tree 模式是目录树哈希（见 3.4）。
 - `artifact.install_mode`：`tree`（默认）或 `file`。
 - `artifact.mirrors`：HTTP provider 的回退镜像，按顺序尝试。
-- `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；哈希不匹配、补丁不可用或 `install_mode: "tree"` 时回退全量 `artifact.url`。
+- `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；哈希不匹配、补丁不可用或 `install_mode: "tree"` 时回退全量 `artifact.url`。当前仅 `FileProvider` 实现 `stage_delta`；`HttpProvider` 未覆盖该 trait 方法（默认 `Ok(None)`），所以 HTTP/HTTPS feed 一律回退全量。
 - `artifact.archive` / `expanded_size`：`archive=true` 仅支持 tar / tar.gz 的受控解包，`expanded_size` 用于解包上限；zip 返回 `Unsupported`。
 
 ### 3.2 签名方案
@@ -258,6 +258,7 @@ applied / health_wait / health_passed 失败
 要点：
 
 - helper 不接受请求中的任意执行路径；`install_root`、`relaunch_exe`、公钥全部来自 root/Administrator 所有的 `HelperConfig`。
+- `HelperConfig::load` 的文件校验只覆盖 Unix 的 `mode & 0o022 == 0`（拒绝 group/other 可写），**不校验属主是否为 root**；Windows 侧校验客户端 token SID 与 `allowed_account`，同样不校验配置文件属主。文件归属由部署方保证。
 - 请求只携带更新实体（journal）和 payload 引用；helper 复制到自己的事务目录后重新校验，避免用户可写 staging 直接 rename 到系统目录。
 - 平台形态：
   - macOS：Unix domain socket，`LOCAL_PEERCRED` 校验客户端 uid。
@@ -282,6 +283,7 @@ Windows 的额外约束：
 - 更新器放在 `%LOCALAPPDATA%\<Vendor>\<Product>\updater\<version>\`，不放进安装目录。
 - 宿主若把 updater 放进 “退出即杀” 的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job。
 - 文件被占用时进入 `rollback_pending`，下次恢复重试，不强杀业务应用。
+- `process::start_id` 在 Windows 返回空字符串；恢复时只按 PID 判断存活，没有启动时间校验，PID 复用防护目前只在 Linux/macOS 有实际值。
 
 ---
 
@@ -304,6 +306,8 @@ Windows 的额外约束：
    - 健康失败真回滚：新应用报告 failure 后退出，安装目录恢复旧版本，journal `rolled_back`。
    - 超时回滚：新应用不报告并延迟退出，updater 超时后在宽限期内等待退出并回滚。
    - 崩溃恢复：`RELAYUP_FAILPOINT` 让 updater 在换入中途 abort，`relayup recover` 后安装目录处于旧版或新版之一，绝不缺失。
+
+   CI 的绝对 URL e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端；CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖（原因与替代证据见 8.1）。
 
 ### 7.2 “健康检查失败要真回滚”怎么验证
 
@@ -360,7 +364,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：43 个 core 单元测试、6 个 HTTP 集成测试、14 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 66 个全部通过。
+- `cargo test --workspace`：44 个 core 单元测试、6 个 HTTP 集成测试、14 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 67 个全部通过。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 
 ### 8.2 Windows 真机验证基线

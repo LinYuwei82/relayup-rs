@@ -14,6 +14,8 @@ const MAX_ATTEMPTS: u32 = 3;
 /// `signature_url` values are resolved against the manifest URL, matching the
 /// file provider's "safe relative path" rule. Absolute `https://` URLs are
 /// used as-is; absolute `http://` URLs are only accepted for localhost.
+/// Binary deltas are not implemented for HTTP: `stage_delta` keeps the trait
+/// default (`Ok(None)`), so every download falls back to the full artifact.
 pub struct HttpProvider {
     manifest_url: String,
     agent: ureq::Agent,

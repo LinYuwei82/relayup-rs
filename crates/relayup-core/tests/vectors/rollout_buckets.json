@@ -1,0 +1,132 @@
+{
+  "algorithm": "sha256_hex(\"<device_id>|<version>|<build>\")[..8] parsed as u32, then % 100 (matches relayup C++ rollout_bucket)",
+  "note": "build values stay within int32 so both Rust (u64) and C++ (int) produce the same decimal string",
+  "vectors": [
+    {
+      "device_id": "f768064f958507ad239eed24c2c063fe",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 36
+    },
+    {
+      "device_id": "5966eb44e0c6774455113dc30e9a8df5",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 2
+    },
+    {
+      "device_id": "b9c48cb01720800e4ca82984fcb042d9",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 55
+    },
+    {
+      "device_id": "a83c546dbc4d13dcd6c93f01a9f18630",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 73
+    },
+    {
+      "device_id": "ace970fccddba416a3966023df2d5c05",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 98
+    },
+    {
+      "device_id": "00633256e25fe71d4fe2c4e12b5eadad",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 5
+    },
+    {
+      "device_id": "e66c0e9819428e8a34c6049fa9998118",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 27
+    },
+    {
+      "device_id": "3c19c840d9f9bacda62d2465be71c2d9",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 60
+    },
+    {
+      "device_id": "e7f137f5a11b5c7df5a6b47b57a73cab",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 14
+    },
+    {
+      "device_id": "12f034c143d2ba1160a8a1e2fdbc4be2",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 49
+    },
+    {
+      "device_id": "83de0b93946a0998d6567964cfbaa4dd",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 93
+    },
+    {
+      "device_id": "068c193bf65cc9029f777337923fe54e",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 10
+    },
+    {
+      "device_id": "0123456789abcdef0123456789abcdef",
+      "version": "2.0.0",
+      "build": 2,
+      "bucket": 25
+    },
+    {
+      "device_id": "0123456789ABCDEF0123456789ABCDEF",
+      "version": "1.2.3",
+      "build": 42,
+      "bucket": 6
+    },
+    {
+      "device_id": "device-with-hyphens-0001",
+      "version": "10.0.0",
+      "build": 1000,
+      "bucket": 51
+    },
+    {
+      "device_id": "short-id",
+      "version": "0.1.0",
+      "build": 0,
+      "bucket": 97
+    },
+    {
+      "device_id": "ffffffffffffffffffffffffffffffff",
+      "version": "3.4.5",
+      "build": 2147483647,
+      "bucket": 97
+    },
+    {
+      "device_id": "00000000000000000000000000000001",
+      "version": "1.0.0",
+      "build": 7,
+      "bucket": 87
+    },
+    {
+      "device_id": "ffffffffffffffffffffffffffffffff",
+      "version": "2.0.0",
+      "build": 99,
+      "bucket": 92
+    },
+    {
+      "device_id": "681409de4e8dcb44e6b19ce9a75efff7",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 99
+    },
+    {
+      "device_id": "f799b374b7077ffec416c7fc96af82b2",
+      "version": "1.0.0",
+      "build": 1,
+      "bucket": 0
+    }
+  ]
+}

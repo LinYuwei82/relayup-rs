@@ -28,6 +28,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The absolute-URL e2e only uses http://127.0.0.1; a green matrix does not
+      # mean the HTTPS download path is covered by CI (see README).
       - name: Test
         run: cargo test --workspace
 

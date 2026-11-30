@@ -113,6 +113,8 @@ pub fn is_alive(pid: u32) -> bool {
 
 /// Best-effort process start identity. Full implementations use pidfd /
 /// proc_pidinfo / GetProcessTimes; the skeleton only needs a diagnostic hint.
+/// Windows returns an empty string, so PID-reuse protection is only meaningful
+/// on Linux/macOS.
 pub fn start_id(pid: u32) -> String {
     #[cfg(target_os = "linux")]
     {

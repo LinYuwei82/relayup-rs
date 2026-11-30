@@ -58,7 +58,13 @@ pub fn random_id() -> String {
     hex::encode(bytes)
 }
 
-/// Stable rollout bucketing: `sha256(device_id|version|build)` modulo 100.
+/// Stable rollout bucketing shared with the C++ relayup mainline: hash
+/// `device_id|version|build` with SHA-256, take the first 8 lowercase hex
+/// characters, parse them as a `u32`, then take the value modulo 100.
+///
+/// The 8-hex prefix covers 2^32 values and `2^32 % 100 == 96`, so the bucket
+/// bias is about 2.3e-8. A single byte is not equivalent: 256 is not divisible
+/// by 100, and the old mapping overshot low rollout percentages by 17.19%.
 pub fn rollout_hit(device_id: &str, version: &str, build: u64, rollout: u16) -> bool {
     if rollout >= 100 {
         return true;
@@ -66,9 +72,13 @@ pub fn rollout_hit(device_id: &str, version: &str, build: u64, rollout: u16) -> 
     if rollout == 0 {
         return false;
     }
+    rollout_bucket(device_id, version, build) < rollout
+}
+
+fn rollout_bucket(device_id: &str, version: &str, build: u64) -> u16 {
     let digest = sha256_bytes(format!("{device_id}|{version}|{build}").as_bytes());
-    let bucket = (u8::from_str_radix(&digest[..2], 16).unwrap_or(0) as u16) % 100;
-    bucket < rollout
+    let prefix = u32::from_str_radix(&digest[..8], 16).unwrap_or(0);
+    (prefix % 100) as u16
 }
 
 #[cfg(test)]
@@ -106,5 +116,32 @@ mod tests {
             hits > 350 && hits < 650,
             "unexpected bucket distribution: {hits}"
         );
+    }
+
+    #[test]
+    fn rollout_bucket_matches_shared_vectors() {
+        let raw = include_str!("../tests/vectors/rollout_buckets.json");
+        let document: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let vectors = document["vectors"].as_array().expect("vectors array");
+        assert!(vectors.len() >= 20, "expected a meaningful vector set");
+        assert!(vectors
+            .iter()
+            .any(|vector| vector["bucket"].as_u64() == Some(0)));
+        assert!(vectors
+            .iter()
+            .any(|vector| vector["bucket"].as_u64() == Some(99)));
+        for vector in vectors {
+            let device = vector["device_id"].as_str().unwrap();
+            let version = vector["version"].as_str().unwrap();
+            let build = vector["build"].as_u64().unwrap();
+            let expected = vector["bucket"].as_u64().unwrap() as u16;
+            assert_eq!(
+                rollout_bucket(device, version, build),
+                expected,
+                "device={device} version={version} build={build}"
+            );
+            assert!(!rollout_hit(device, version, build, expected));
+            assert!(rollout_hit(device, version, build, expected + 1));
+        }
     }
 }

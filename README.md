@@ -19,11 +19,14 @@
 主线实现是 C++23 的 [relayup](https://github.com/LinYuwei82/relayup)；relayup-rs 是探索与验证分支，用 Rust 复刻核心链路，目标是**语义对齐、可对照、可快速试错**：
 
 - 清单同为 schema 1（`product` / `version` / `build` / `channel` / `rollout` / `artifact` / `signature_url`）。
-- journal 状态机一致：`staged → swapped → health_pending → health_passed → committed`，失败进入 `rollback_pending → rolled_back`，`committed` / `rolled_back` 为终态。
+- journal 状态机一致：`prepared → materializing → ready → applying → applied → health_wait → health_passed → committed`；`applied` / `health_wait` / `health_passed` 之后失败进入 `rollback_pending → rolled_back`，`committed` / `rolled_back` 为终态。
 - 健康握手沿用同一套 env + 本地 IPC + nonce/update_id/build/pid 身份校验；helper protocol 也对齐到 2。
 - 清单极简 JSON 与 journal 字段可直接并排比较，便于两套实现互相验证。
 
 差异：relayup-rs 只覆盖核心更新链路；安装器 UI、稳定 bootstrapper 等产品化能力不在探索范围内，由 C++ 主线承担。
+
+- 单文件增量（RLDP2）目前只在本地文件 feed（`FileProvider`）生效；`HttpProvider` 未实现 `stage_delta`，走 trait 默认的 `Ok(None)`，因此公网 HTTPS 一律下载全量产物。
+- rollout 分桶与 C++ 主线共用同一算法：`sha256(device_id|version|build)` 十六进制摘要前 8 位解析为 `u32` 再 `% 100`；共享测试向量固定在 `crates/relayup-core/tests/vectors/rollout_buckets.json`。
 
 ## 探索实验
 
@@ -149,7 +152,7 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 66 项全绿；`codesign` + `spctl` 平台签名校验可用 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 67 项全绿；`codesign` + `spctl` 平台签名校验可用 |
 | Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 69 项全绿（含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
 | Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 65 项全绿（真机此前 60 项）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
@@ -169,6 +172,8 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 - Linux root 提权下的安装矩阵未覆盖；Windows 只在普通提权令牌 + `Program Files` 场景实测。
 - helper 从 SSH 会话启动会随会话退出，需要服务或计划任务托管（托管形态本身不在范围内）。
+- `HelperConfig` 属主未校验：Unix 只拒绝 group/other 可写（`mode & 0o022`），不检查属主是否为 root；Windows 只按 `allowed_account` 校验客户端 SID，也不检查配置文件属主。文件由部署方保证归属。
+- Windows 的 `process::start_id` 返回空字符串，PID 复用防护目前只在 Linux/macOS 有实际值。
 
 ## 里程碑
 
