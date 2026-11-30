@@ -41,6 +41,19 @@ pub trait UpdateProvider {
         staging_root: &Path,
         limits: StageLimits,
     ) -> Result<PathBuf>;
+
+    /// Optional delta path. Returning `Ok(None)` means "no usable delta, fall
+    /// back to the full artifact". Implementations must verify the target hash
+    /// before returning a payload.
+    fn stage_delta(
+        &self,
+        _artifact: &Artifact,
+        _base: &Path,
+        _staging_root: &Path,
+        _limits: StageLimits,
+    ) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
 }
 
 pub fn resolve_signature(root: &Path, manifest: &Manifest) -> Result<String> {

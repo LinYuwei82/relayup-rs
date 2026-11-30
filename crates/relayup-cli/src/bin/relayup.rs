@@ -6,11 +6,12 @@ use relayup_cli::common::{
 use relayup_core::error::{Error, ErrorCode, Result};
 use relayup_core::journal::{self, Journal};
 use relayup_core::lock::InstanceLock;
-use relayup_core::manifest::Manifest;
+use relayup_core::manifest::{InstallMode, Manifest};
+use relayup_core::scheduler::AutoCheckScheduler;
 use relayup_core::signature::{KeyPair, Keyring};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "relayup", version, about = "relayup-rs update framework CLI")]
@@ -55,6 +56,12 @@ enum Command {
         trust: TrustArgs,
         #[command(flatten)]
         feed: FeedArgs,
+        /// Repeat the check every N seconds (0 = check once).
+        #[arg(long, default_value_t = 0)]
+        repeat_seconds: u64,
+        /// Add random 0..=N seconds of jitter between repeated checks.
+        #[arg(long, default_value_t = 0)]
+        jitter_seconds: u64,
     },
     /// Check, stage, write the handoff journal and start the updater.
     Update {
@@ -83,6 +90,35 @@ enum Command {
         #[arg(long)]
         journal: PathBuf,
     },
+    /// Create or apply a native RLDP2 binary delta.
+    Delta {
+        #[command(subcommand)]
+        action: DeltaCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeltaCommand {
+    /// Create a patch from an old file to a new file.
+    Make {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Apply a patch to a base file.
+    Apply {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        patch: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 8589934592)]
+        max_output: u64,
+    },
 }
 
 fn main() {
@@ -103,7 +139,12 @@ fn run() -> Result<()> {
             input,
             signature,
         } => verify(&public_keys, &input, &signature),
-        Command::Check { trust, feed } => check(&trust, &feed),
+        Command::Check {
+            trust,
+            feed,
+            repeat_seconds,
+            jitter_seconds,
+        } => check(&trust, &feed, repeat_seconds, jitter_seconds),
         Command::Update {
             policy,
             feed,
@@ -113,6 +154,7 @@ fn run() -> Result<()> {
         } => update(&policy, &feed, updater.as_deref(), wait, wait_timeout_ms),
         Command::Recover { journal, policy } => recover(&journal, &policy),
         Command::Status { journal } => status(&journal),
+        Command::Delta { action } => delta(action),
     }
 }
 
@@ -176,7 +218,35 @@ fn verify(public_keys: &[String], input: &Path, signature: &Path) -> Result<()> 
     Ok(())
 }
 
-fn check(trust: &TrustArgs, feed: &FeedArgs) -> Result<()> {
+fn check(
+    trust: &TrustArgs,
+    feed: &FeedArgs,
+    repeat_seconds: u64,
+    jitter_seconds: u64,
+) -> Result<()> {
+    if repeat_seconds == 0 {
+        return check_once(trust, feed);
+    }
+    let mut scheduler = AutoCheckScheduler::new(
+        Duration::from_secs(repeat_seconds),
+        Duration::from_secs(jitter_seconds),
+        true,
+    );
+    loop {
+        if scheduler.poll(Instant::now()).is_some() {
+            if let Err(error) = check_once(trust, feed) {
+                eprintln!(
+                    "{}",
+                    serde_json::to_string(&error).unwrap_or_else(|_| error.to_string())
+                );
+            }
+            scheduler.mark_done(Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn check_once(trust: &TrustArgs, feed: &FeedArgs) -> Result<()> {
     let manager = build_manager(trust, feed)?;
     let result = manager.check(&feed.current_version, feed.current_build)?;
     match result.checked {
@@ -234,7 +304,12 @@ fn update(
             "policy product changed unexpectedly",
         ));
     }
-    let staged = manager.stage(&checked, stage_limits(&apply_policy))?;
+    let base = match checked.bundle.manifest.artifact.install_mode {
+        InstallMode::Tree => apply_policy.install_root.clone(),
+        InstallMode::File => apply_policy.relaunch_path(),
+    };
+    let base = base.exists().then_some(base);
+    let staged = manager.stage_with_base(&checked, base.as_deref(), stage_limits(&apply_policy))?;
     let updater = match updater {
         Some(path) => path.to_path_buf(),
         None => default_updater_path()?,
@@ -281,6 +356,57 @@ fn status(journal_path: &Path) -> Result<()> {
     let journal = journal::read(journal_path)?;
     println!("{}", serde_json::to_string_pretty(&journal)?);
     Ok(())
+}
+
+fn delta(action: DeltaCommand) -> Result<()> {
+    match action {
+        DeltaCommand::Make {
+            base,
+            target,
+            output,
+        } => {
+            let base_bytes = fs::read(&base)?;
+            let target_bytes = fs::read(&target)?;
+            let patch = relayup_core::delta::create(&base_bytes, &target_bytes)?;
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&output, &patch)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "patch": output,
+                    "size": patch.len(),
+                    "base_sha256": relayup_core::hash::sha256_bytes(&base_bytes),
+                    "target_sha256": relayup_core::hash::sha256_bytes(&target_bytes),
+                })
+            );
+            Ok(())
+        }
+        DeltaCommand::Apply {
+            base,
+            patch,
+            output,
+            max_output,
+        } => {
+            let base_bytes = fs::read(&base)?;
+            let patch_bytes = fs::read(&patch)?;
+            let target = relayup_core::delta::apply(&base_bytes, &patch_bytes, max_output)?;
+            if let Some(parent) = output.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&output, &target)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "output": output,
+                    "size": target.len(),
+                    "sha256": relayup_core::hash::sha256_bytes(&target),
+                })
+            );
+            Ok(())
+        }
+    }
 }
 
 fn default_updater_path() -> Result<PathBuf> {

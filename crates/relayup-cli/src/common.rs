@@ -4,7 +4,8 @@ use relayup_core::journal::{self, Journal, JournalState};
 use relayup_core::manifest::Manifest;
 use relayup_core::policy::ApplyPolicy;
 use relayup_core::provider::file::FileProvider;
-use relayup_core::provider::StageLimits;
+use relayup_core::provider::http::HttpProvider;
+use relayup_core::provider::{StageLimits, UpdateProvider};
 use relayup_core::signature::Keyring;
 use relayup_core::UpdateManager;
 use std::path::{Path, PathBuf};
@@ -81,13 +82,19 @@ pub struct FeedArgs {
 }
 
 pub fn build_manager(trust: &TrustArgs, feed: &FeedArgs) -> Result<UpdateManager> {
-    let provider = FileProvider::new(&feed.feed)?;
+    let feed_text = feed.feed.to_string_lossy();
+    let provider: Box<dyn UpdateProvider> =
+        if feed_text.starts_with("http://") || feed_text.starts_with("https://") {
+            Box::new(HttpProvider::new(feed_text.into_owned())?)
+        } else {
+            Box::new(FileProvider::new(&feed.feed)?)
+        };
     let keyring = Keyring::from_specs(&trust.public_keys)?;
     UpdateManager::new(
         &trust.product,
         &feed.channel,
         &trust.work_root,
-        Box::new(provider),
+        provider,
         keyring,
         feed.device_id.clone(),
     )

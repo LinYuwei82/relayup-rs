@@ -14,6 +14,22 @@ pub enum InstallMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactDelta {
+    /// Patch container format. `rldp2` is the bounded native binary patch.
+    #[serde(default = "default_delta_format", alias = "algorithm")]
+    pub format: String,
+    pub url: String,
+    pub from_sha256: String,
+    pub to_sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+fn default_delta_format() -> String {
+    "rldp2".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Artifact {
     #[serde(default)]
     pub url: String,
@@ -28,10 +44,11 @@ pub struct Artifact {
     pub archive: bool,
     #[serde(default)]
     pub expanded_size: Option<u64>,
-    /// Parsed for forward compatibility. The skeleton always falls back to the
-    /// full artifact and never applies deltas.
+    /// Optional binary patches. The transaction always verifies the final
+    /// target hash; unavailable, mismatching or unsupported deltas fall back to
+    /// the full artifact.
     #[serde(default)]
-    pub deltas: Vec<serde_json::Value>,
+    pub deltas: Vec<ArtifactDelta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,13 +207,6 @@ impl Manifest {
                 "manifest must declare signature or signature_url",
             ));
         }
-        if self.artifact.archive {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "manifest",
-                "archive payloads are not implemented in the skeleton",
-            ));
-        }
         if !is_lower_sha256_hex(&self.artifact.sha256) {
             return Err(Error::new(
                 ErrorCode::InvalidManifest,
@@ -233,6 +243,36 @@ impl Manifest {
                     format!("unsafe artifact mirror: {mirror}"),
                 )
             })?;
+        }
+        for delta in &self.artifact.deltas {
+            safe_relative_path(&delta.url).map_err(|_| {
+                Error::new(
+                    ErrorCode::InvalidManifest,
+                    "manifest",
+                    format!("unsafe delta url: {}", delta.url),
+                )
+            })?;
+            if !is_lower_sha256_hex(&delta.from_sha256) || !is_lower_sha256_hex(&delta.to_sha256) {
+                return Err(Error::new(
+                    ErrorCode::InvalidManifest,
+                    "manifest",
+                    "delta hashes must be 64 lowercase hex characters",
+                ));
+            }
+            if delta.to_sha256 != self.artifact.sha256 {
+                return Err(Error::new(
+                    ErrorCode::InvalidManifest,
+                    "manifest",
+                    "delta target hash must equal artifact.sha256",
+                ));
+            }
+            if delta.format != "rldp2" {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "manifest",
+                    format!("unsupported delta format: {}", delta.format),
+                ));
+            }
         }
         Ok(())
     }
@@ -276,14 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_archive_and_unsafe_url() {
+    fn accepts_archive_and_rejects_unsafe_url() {
         let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
         value["artifact"]["archive"] = serde_json::json!(true);
+        value["artifact"]["expanded_size"] = serde_json::json!(1024);
         let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(
-            manifest.validate().unwrap_err().code,
-            ErrorCode::Unsupported
-        );
+        manifest.validate().unwrap();
 
         let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
         value["artifact"]["url"] = serde_json::json!("../../etc/passwd");

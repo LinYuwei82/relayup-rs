@@ -27,12 +27,14 @@ pub struct CheckedUpdate {
     pub current_build: u64,
 }
 
+#[derive(Debug)]
 pub struct CheckResult {
     pub available: bool,
     pub reason: Option<String>,
     pub checked: Option<CheckedUpdate>,
 }
 
+#[derive(Debug)]
 pub struct StagedUpdate {
     pub checked: CheckedUpdate,
     pub staging_root: PathBuf,
@@ -166,16 +168,40 @@ impl UpdateManager {
     }
 
     pub fn stage(&self, checked: &CheckedUpdate, limits: StageLimits) -> Result<StagedUpdate> {
+        self.stage_with_base(checked, None, limits)
+    }
+
+    /// Stages the update, trying a binary delta against `base` first. A missing,
+    /// mismatching or unsupported delta silently falls back to the full artifact.
+    pub fn stage_with_base(
+        &self,
+        checked: &CheckedUpdate,
+        base: Option<&Path>,
+        limits: StageLimits,
+    ) -> Result<StagedUpdate> {
         let staging_root = self.work_root.join(format!("stage-{}", checked.update_id));
         if staging_root.exists() {
             crate::fsutil::remove_any(&staging_root)?;
         }
         std::fs::create_dir_all(&staging_root)?;
-        let payload = self.provider.stage_artifact(
-            &checked.bundle.manifest.artifact,
-            &staging_root,
-            limits,
-        )?;
+        let artifact = &checked.bundle.manifest.artifact;
+        let delta = match base {
+            Some(base) => self
+                .provider
+                .stage_delta(artifact, base, &staging_root, limits)?,
+            None => None,
+        };
+        let payload = match delta {
+            Some(payload) => payload,
+            None => {
+                if staging_root.exists() {
+                    crate::fsutil::remove_any(&staging_root)?;
+                }
+                std::fs::create_dir_all(&staging_root)?;
+                self.provider
+                    .stage_artifact(artifact, &staging_root, limits)?
+            }
+        };
         Ok(StagedUpdate {
             checked: checked.clone(),
             staging_root,

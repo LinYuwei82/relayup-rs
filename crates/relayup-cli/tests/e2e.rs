@@ -110,6 +110,109 @@ impl Fixture {
         ]));
     }
 
+    fn publish_archive(&self, version: &str, build: u64) {
+        let payload = self.feed.join("payload");
+        if payload.exists() {
+            fs::remove_dir_all(&payload).unwrap();
+        }
+        fs::create_dir_all(&payload).unwrap();
+        copy_app(&demo_app(), &payload.join("demo-app"));
+        fs::write(payload.join("version.txt"), format!("{version}\n")).unwrap();
+        let tree_hash = sha256_tree(&payload).unwrap();
+
+        let archive_path = self.feed.join("payload.tar.gz");
+        let file = fs::File::create(&archive_path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        builder
+            .append_path_with_name(payload.join("demo-app"), "demo-app")
+            .unwrap();
+        builder
+            .append_path_with_name(payload.join("version.txt"), "version.txt")
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let size = fs::metadata(&archive_path).unwrap().len();
+        let expanded_size = fs::metadata(payload.join("demo-app")).unwrap().len()
+            + fs::metadata(payload.join("version.txt")).unwrap().len();
+        let manifest = json!({
+            "schema": 1,
+            "product": "demo",
+            "version": version,
+            "build": build,
+            "channel": "stable",
+            "rollout": 100,
+            "key_id": "test-key",
+            "signature_url": "manifest.sig",
+            "release_notes": format!("demo {version}"),
+            "artifact": {
+                "url": "payload.tar.gz",
+                "size": size,
+                "sha256": tree_hash,
+                "install_mode": "tree",
+                "archive": true,
+                "expanded_size": expanded_size,
+            }
+        });
+        fs::write(
+            self.feed.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        run_ok(Command::new(relayup()).args([
+            "sign",
+            "--key",
+            self.root.join("keys/release.secret").to_str().unwrap(),
+            "--input",
+            self.feed.join("manifest.json").to_str().unwrap(),
+            "--output",
+            self.feed.join("manifest.sig").to_str().unwrap(),
+        ]));
+    }
+
+    fn publish_file_delta(&self, version: &str, build: u64, from: &[u8], target: &[u8]) {
+        let patch = relayup_core::delta::create(from, target).unwrap();
+        fs::write(self.feed.join("delta.rldp"), &patch).unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "product": "demo",
+            "version": version,
+            "build": build,
+            "channel": "stable",
+            "rollout": 100,
+            "key_id": "test-key",
+            "signature_url": "manifest.sig",
+            "release_notes": format!("demo {version}"),
+            "artifact": {
+                "url": "payload-missing",
+                "size": target.len(),
+                "sha256": relayup_core::hash::sha256_bytes(target),
+                "install_mode": "file",
+                "deltas": [{
+                    "format": "rldp2",
+                    "url": "delta.rldp",
+                    "from_sha256": relayup_core::hash::sha256_bytes(from),
+                    "to_sha256": relayup_core::hash::sha256_bytes(target),
+                    "size": patch.len(),
+                }]
+            }
+        });
+        fs::write(
+            self.feed.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        run_ok(Command::new(relayup()).args([
+            "sign",
+            "--key",
+            self.root.join("keys/release.secret").to_str().unwrap(),
+            "--input",
+            self.feed.join("manifest.json").to_str().unwrap(),
+            "--output",
+            self.feed.join("manifest.sig").to_str().unwrap(),
+        ]));
+    }
+
     fn update(
         &self,
         old_version: &str,
@@ -380,4 +483,41 @@ fn crash_after_swap_recovers_forward_and_commits() {
     let recovered = fixture.journal();
     assert_eq!(recovered.state, JournalState::Committed);
     assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+#[test]
+fn archive_feed_update_commits() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish_archive("2.0.0", 2);
+
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+#[test]
+fn file_delta_update_commits_without_a_full_payload() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    let old = fs::read(fixture.install.join("demo-app")).unwrap();
+    let mut target = old.clone();
+    target.extend_from_slice(b"\nRLDP2-DELTA-MARKER\n");
+    fixture.publish_file_delta("2.0.0", 2, &old, &target);
+
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(fs::read(fixture.install.join("demo-app")).unwrap(), target);
 }

@@ -1,43 +1,431 @@
 use crate::error::{Error, ErrorCode, Result};
-use crate::manifest::Artifact;
+use crate::fsutil::{safe_relative_path, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES};
+use crate::hash::sha256_file;
+use crate::manifest::{Artifact, InstallMode, Manifest};
 use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// HTTP transport placeholder. The trait and manifest semantics are shared with
-/// `FileProvider`, so a future HTTPS implementation only needs to fill in this
-/// type. The skeleton deliberately returns `Unsupported`.
+const MAX_ATTEMPTS: u32 = 3;
+
+/// HTTPS/HTTP feed. Relative `artifact.url`, `artifact.mirrors` and
+/// `signature_url` values are resolved against the manifest URL, matching the
+/// file provider's "safe relative path" rule.
 pub struct HttpProvider {
-    pub manifest_url: String,
+    manifest_url: String,
+    agent: ureq::Agent,
 }
 
 impl HttpProvider {
-    pub fn new(manifest_url: impl Into<String>) -> Self {
-        Self {
-            manifest_url: manifest_url.into(),
+    pub fn new(manifest_url: impl Into<String>) -> Result<Self> {
+        let manifest_url = manifest_url.into();
+        if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "provider",
+                format!("unsupported feed URL: {manifest_url}"),
+            ));
         }
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(60))
+            .build();
+        Ok(Self {
+            manifest_url,
+            agent,
+        })
+    }
+
+    pub fn manifest_url(&self) -> &str {
+        &self.manifest_url
+    }
+
+    fn resolve(&self, relative: &str) -> Result<String> {
+        safe_relative_path(relative)?;
+        let base = self
+            .manifest_url
+            .rsplit_once('/')
+            .map(|(base, _)| base)
+            .unwrap_or(self.manifest_url.as_str());
+        Ok(format!("{base}/{}", relative.trim_start_matches('/')))
+    }
+
+    fn fetch(&self, url: &str, range: Option<u64>) -> Result<ureq::Response> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut request = self.agent.get(url);
+            if let Some(offset) = range {
+                request = request.set("Range", &format!("bytes={offset}-"));
+            }
+            match request.call() {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    let retryable = is_retryable(&error);
+                    if retryable && attempt < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(100 * attempt as u64));
+                        continue;
+                    }
+                    return Err(http_error(url, error));
+                }
+            }
+        }
+    }
+
+    fn read_capped(&self, response: ureq::Response, max_bytes: u64) -> Result<Vec<u8>> {
+        if let Some(length) = response
+            .header("content-length")
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            if length > max_bytes {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "http",
+                    format!("response is {length} bytes, limit is {max_bytes}"),
+                ));
+            }
+        }
+        let mut reader = response.into_reader().take(max_bytes + 1);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(|error| {
+            Error::new(
+                ErrorCode::Network,
+                "http",
+                format!("failed to read response body: {error}"),
+            )
+        })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "http",
+                format!("response exceeds {max_bytes} bytes"),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn download(
+        &self,
+        url: &str,
+        destination: &Path,
+        expected_size: u64,
+        expected_sha256: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<()> {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let part = part_path(destination);
+        let _ = fs::remove_file(&part);
+        let limit = if expected_size == 0 {
+            max_bytes
+        } else {
+            expected_size.min(max_bytes)
+        };
+
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let offset = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+            let response = self.fetch(url, (offset > 0).then_some(offset))?;
+            let status = response.status();
+            let append = status == 206 && offset > 0;
+            let mut options = fs::OpenOptions::new();
+            options.create(true);
+            if append {
+                options.append(true);
+            } else {
+                options.write(true).truncate(true);
+            }
+            let mut file = options.open(&part)?;
+            let mut written = if append { offset } else { 0 };
+            let copy_result =
+                copy_body(&mut response.into_reader(), &mut file, &mut written, limit);
+            let _ = file.sync_all();
+            drop(file);
+            if let Err(error) = copy_result {
+                if error.retryable && attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(100 * attempt as u64));
+                    continue;
+                }
+                return Err(error);
+            }
+
+            let actual_size = fs::metadata(&part)?.len();
+            if expected_size != 0 && actual_size != expected_size {
+                let _ = fs::remove_file(&part);
+                return Err(Error::new(
+                    ErrorCode::HashMismatch,
+                    "http",
+                    format!("downloaded {actual_size} bytes, expected {expected_size}: {url}"),
+                ));
+            }
+            if let Some(expected) = expected_sha256 {
+                let actual = sha256_file(&part)?;
+                if actual != expected {
+                    let _ = fs::remove_file(&part);
+                    return Err(Error::new(
+                        ErrorCode::HashMismatch,
+                        "http",
+                        format!("downloaded hash {actual}, expected {expected}: {url}"),
+                    ));
+                }
+            }
+            fs::rename(&part, destination)?;
+            return Ok(());
+        }
+    }
+
+    fn fetch_archive(
+        &self,
+        artifact: &Artifact,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<PathBuf> {
+        let archive_name = Path::new(&artifact.url)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("payload.tar");
+        let archive_path = staging_root.join(format!("archive-{archive_name}"));
+        let destination = staging_root.join("payload");
+        let mut last_error = None;
+        for url in self.artifact_urls(artifact)? {
+            match self.download(&url, &archive_path, artifact.size, None, limits.max_bytes) {
+                Ok(()) => {
+                    crate::fsutil::remove_any(&destination)?;
+                    crate::archive::unpack(
+                        &archive_path,
+                        &destination,
+                        limits.max_bytes,
+                        limits.max_files,
+                        artifact.expanded_size,
+                    )?;
+                    let actual = crate::hash::sha256_tree(&destination)?;
+                    if actual != artifact.sha256 {
+                        let _ = crate::fsutil::remove_any(&destination);
+                        last_error = Some(Error::new(
+                            ErrorCode::HashMismatch,
+                            "stage",
+                            format!(
+                                "expanded tree hash mismatch: expected {}, got {}",
+                                artifact.sha256, actual
+                            ),
+                        ));
+                        continue;
+                    }
+                    return Ok(destination);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "stage",
+                "no HTTP artifact URL available",
+            )
+        }))
+    }
+
+    fn stage_from_http(
+        &self,
+        artifact: &Artifact,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<PathBuf> {
+        fs::create_dir_all(staging_root)?;
+        if artifact.archive {
+            return self.fetch_archive(artifact, staging_root, limits);
+        }
+        if artifact.install_mode != InstallMode::File {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "stage",
+                "HTTP tree payloads must be published as an archive",
+            ));
+        }
+        let destination = staging_root.join("payload");
+        let mut last_error = None;
+        for url in self.artifact_urls(artifact)? {
+            match self.download(
+                &url,
+                &destination,
+                artifact.size,
+                Some(&artifact.sha256),
+                limits.max_bytes,
+            ) {
+                Ok(()) => return Ok(destination),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "stage",
+                "no HTTP artifact URL available",
+            )
+        }))
+    }
+
+    fn artifact_urls(&self, artifact: &Artifact) -> Result<Vec<String>> {
+        let mut urls = Vec::new();
+        let mut push = |relative: &str| -> Result<()> {
+            if relative.trim().is_empty() {
+                return Ok(());
+            }
+            let url = self.resolve(relative)?;
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+            Ok(())
+        };
+        push(&artifact.url)?;
+        for mirror in &artifact.mirrors {
+            push(mirror)?;
+        }
+        if urls.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "stage",
+                "artifact has no URL or mirror",
+            ));
+        }
+        Ok(urls)
     }
 }
 
 impl UpdateProvider for HttpProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
-        let _ = &self.manifest_url;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "provider",
-            "HTTP provider is not implemented in the skeleton",
-        ))
+        let response = self.fetch(&self.manifest_url, None)?;
+        let raw = self.read_capped(response, MAX_MANIFEST_BYTES)?;
+        let manifest = Manifest::parse(&raw)?;
+        manifest.validate()?;
+
+        let signature = match manifest
+            .signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(inline) => inline.to_string(),
+            None => {
+                let url = manifest
+                    .signature_url
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::InvalidManifest,
+                            "signature",
+                            "manifest does not declare a signature",
+                        )
+                    })?;
+                let url = self.resolve(url)?;
+                let response = self.fetch(&url, None)?;
+                let bytes = self.read_capped(response, MAX_SIGNATURE_BYTES)?;
+                let text = String::from_utf8(bytes).map_err(|error| {
+                    Error::new(
+                        ErrorCode::SignatureInvalid,
+                        "signature",
+                        format!("signature is not UTF-8: {error}"),
+                    )
+                })?;
+                text.trim().to_string()
+            }
+        };
+        if signature.is_empty() {
+            return Err(Error::new(
+                ErrorCode::SignatureInvalid,
+                "signature",
+                "signature is empty",
+            ));
+        }
+        Ok(ManifestBundle {
+            raw,
+            manifest,
+            signature,
+        })
     }
 
     fn stage_artifact(
         &self,
-        _artifact: &Artifact,
-        _staging_root: &Path,
-        _limits: StageLimits,
+        artifact: &Artifact,
+        staging_root: &Path,
+        limits: StageLimits,
     ) -> Result<PathBuf> {
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "provider",
-            "HTTP provider is not implemented in the skeleton",
-        ))
+        self.stage_from_http(artifact, staging_root, limits)
+    }
+}
+
+fn part_path(destination: &Path) -> PathBuf {
+    let mut value = destination.as_os_str().to_os_string();
+    value.push(".part");
+    PathBuf::from(value)
+}
+
+fn copy_body(
+    reader: &mut dyn Read,
+    file: &mut fs::File,
+    written: &mut u64,
+    limit: u64,
+) -> Result<()> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).map_err(|error| {
+            Error::new(
+                ErrorCode::Network,
+                "http",
+                format!("download interrupted: {error}"),
+            )
+            .retryable()
+        })?;
+        if read == 0 {
+            return Ok(());
+        }
+        *written = written.saturating_add(read as u64);
+        if *written > limit {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "http",
+                format!("download exceeds {limit} bytes"),
+            ));
+        }
+        file.write_all(&buffer[..read]).map_err(|error| {
+            let code = if error.raw_os_error() == Some(28) {
+                ErrorCode::DiskFull
+            } else {
+                ErrorCode::Internal
+            };
+            Error::new(code, "http", format!("failed to write download: {error}"))
+        })?;
+    }
+}
+
+fn is_retryable(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Status(status, _) => *status >= 500,
+        ureq::Error::Transport(_) => true,
+    }
+}
+
+fn http_error(url: &str, error: ureq::Error) -> Error {
+    match error {
+        ureq::Error::Status(status, _) => {
+            let mut error = Error::new(
+                ErrorCode::HttpStatus,
+                "http",
+                format!("HTTP {status} for {url}"),
+            );
+            error.retryable = status >= 500;
+            error
+        }
+        ureq::Error::Transport(transport) => Error::new(
+            ErrorCode::Network,
+            "http",
+            format!("request to {url} failed: {transport}"),
+        )
+        .retryable(),
     }
 }

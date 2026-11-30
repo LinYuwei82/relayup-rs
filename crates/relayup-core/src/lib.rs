@@ -1,3 +1,5 @@
+pub mod archive;
+pub mod delta;
 pub mod error;
 pub mod failpoint;
 pub mod fsutil;
@@ -10,6 +12,7 @@ pub mod manifest;
 pub mod policy;
 pub mod process;
 pub mod provider;
+pub mod scheduler;
 pub mod signature;
 pub mod state;
 pub mod transaction;

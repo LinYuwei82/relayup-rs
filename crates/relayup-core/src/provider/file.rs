@@ -2,7 +2,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::{
     copy_file_limited, copy_tree_limited, read_limited, remove_any, safe_join, MAX_MANIFEST_BYTES,
 };
-use crate::hash::{sha256_file, sha256_tree};
+use crate::hash::{sha256_bytes, sha256_file, sha256_tree};
 use crate::manifest::{Artifact, InstallMode, Manifest};
 use crate::provider::{resolve_signature, ManifestBundle, StageLimits, UpdateProvider};
 use std::fs;
@@ -40,6 +40,111 @@ impl FileProvider {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    fn stage_archive(
+        &self,
+        artifact: &Artifact,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<PathBuf> {
+        let source = safe_join(&self.root, &artifact.url)?;
+        let archive_name = Path::new(&artifact.url)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("payload.tar");
+        let archive_path = staging_root.join(format!("archive-{archive_name}"));
+        let destination = staging_root.join("payload");
+        fs::create_dir_all(staging_root)?;
+        remove_any(&destination)?;
+        copy_file_limited(&source, &archive_path, limits.max_bytes)?;
+        if artifact.size != 0 {
+            let actual = fs::metadata(&archive_path)?.len();
+            if actual != artifact.size {
+                let _ = remove_any(&archive_path);
+                return Err(Error::new(
+                    ErrorCode::HashMismatch,
+                    "stage",
+                    format!(
+                        "archive size mismatch: expected {}, got {actual}",
+                        artifact.size
+                    ),
+                ));
+            }
+        }
+        crate::archive::unpack(
+            &archive_path,
+            &destination,
+            limits.max_bytes,
+            limits.max_files,
+            artifact.expanded_size,
+        )?;
+        let actual = sha256_tree(&destination)?;
+        if actual != artifact.sha256 {
+            let _ = remove_any(&destination);
+            return Err(Error::new(
+                ErrorCode::HashMismatch,
+                "stage",
+                format!(
+                    "expanded tree hash mismatch: expected {}, got {}",
+                    artifact.sha256, actual
+                ),
+            ));
+        }
+        Ok(destination)
+    }
+
+    fn stage_delta_payload(
+        &self,
+        artifact: &Artifact,
+        base: &Path,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<Option<PathBuf>> {
+        if artifact.install_mode != InstallMode::File || artifact.deltas.is_empty() {
+            return Ok(None);
+        }
+        if !base.is_file() {
+            return Ok(None);
+        }
+        let base_bytes = match read_limited(base, limits.max_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(None),
+        };
+        let base_hash = sha256_bytes(&base_bytes);
+        for delta in &artifact.deltas {
+            if delta.from_sha256 != base_hash || delta.to_sha256 != artifact.sha256 {
+                continue;
+            }
+            let patch_path = match safe_join(&self.root, &delta.url) {
+                Ok(path) => path,
+                Err(_) => continue,
+            };
+            let patch = match read_limited(&patch_path, limits.max_bytes) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            if delta.size != 0 && patch.len() as u64 != delta.size {
+                continue;
+            }
+            match crate::delta::apply(&base_bytes, &patch, limits.max_bytes) {
+                Ok(output) => {
+                    if sha256_bytes(&output) != artifact.sha256 {
+                        continue;
+                    }
+                    let destination = staging_root.join("payload");
+                    fs::create_dir_all(staging_root)?;
+                    remove_any(&destination)?;
+                    fs::write(&destination, &output)?;
+                    if let Ok(metadata) = fs::metadata(base) {
+                        let _ = fs::set_permissions(&destination, metadata.permissions());
+                    }
+                    return Ok(Some(destination));
+                }
+                Err(_) => continue,
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl UpdateProvider for FileProvider {
@@ -63,11 +168,7 @@ impl UpdateProvider for FileProvider {
         limits: StageLimits,
     ) -> Result<PathBuf> {
         if artifact.archive {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "stage",
-                "archive payloads are not implemented in the skeleton",
-            ));
+            return self.stage_archive(artifact, staging_root, limits);
         }
         let source = safe_join(&self.root, &artifact.url)?;
         let destination = staging_root.join("payload");
@@ -132,5 +233,15 @@ impl UpdateProvider for FileProvider {
             }
         }
         Ok(destination)
+    }
+
+    fn stage_delta(
+        &self,
+        artifact: &Artifact,
+        base: &Path,
+        staging_root: &Path,
+        limits: StageLimits,
+    ) -> Result<Option<PathBuf>> {
+        self.stage_delta_payload(artifact, base, staging_root, limits)
     }
 }

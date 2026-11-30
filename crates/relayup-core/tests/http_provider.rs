@@ -1,0 +1,300 @@
+use relayup_core::error::ErrorCode;
+use relayup_core::hash::sha256_bytes;
+use relayup_core::provider::http::HttpProvider;
+use relayup_core::provider::StageLimits;
+use relayup_core::signature::{KeyPair, Keyring};
+use relayup_core::UpdateManager;
+use serde_json::json;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+struct Response {
+    status: u16,
+    declared_len: Option<usize>,
+    body: Vec<u8>,
+}
+
+type Handler = Arc<dyn Fn(usize, &str, Option<u64>) -> Response + Send + Sync>;
+
+struct TestServer {
+    base: String,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start(handler: Handler) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let index = counter.fetch_add(1, Ordering::SeqCst);
+                        serve(stream, &handler, index);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, handler: &Handler, index: usize) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+        return;
+    }
+    let mut range = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("range: bytes=") {
+            range = value.trim().trim_end_matches('-').parse::<u64>().ok();
+        }
+    }
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap()
+        .to_string();
+    let response = handler(index, &path, range);
+    let declared = response.declared_len.unwrap_or(response.body.len());
+    let header = format!(
+        "HTTP/1.1 {} OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n",
+        response.status
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&response.body);
+    let _ = stream.flush();
+}
+
+struct Feed {
+    _root: tempfile::TempDir,
+    manifest: Vec<u8>,
+    signature: Vec<u8>,
+    spec: String,
+    payload: Vec<u8>,
+}
+
+fn build_feed(payload: &[u8], extra_artifact: serde_json::Value) -> Feed {
+    let root = tempfile::tempdir().unwrap();
+    let keys = KeyPair::generate();
+    let mut artifact = json!({
+        "url": "payload.bin",
+        "size": payload.len(),
+        "sha256": sha256_bytes(payload),
+        "install_mode": "file"
+    });
+    if let Some(extra) = extra_artifact.as_object() {
+        for (key, value) in extra {
+            artifact[key] = value.clone();
+        }
+    }
+    let manifest = serde_json::to_vec_pretty(&json!({
+        "schema": 1,
+        "product": "demo",
+        "version": "2.0.0",
+        "build": 2,
+        "channel": "stable",
+        "rollout": 100,
+        "key_id": "test-key",
+        "signature_url": "manifest.sig",
+        "artifact": artifact
+    }))
+    .unwrap();
+    let signature = keys.sign_bytes(&manifest).into_bytes();
+    Feed {
+        _root: root,
+        manifest,
+        signature,
+        spec: format!("test-key={}", keys.public_key_base64()),
+        payload: payload.to_vec(),
+    }
+}
+
+fn manager(server: &TestServer, feed: &Feed) -> (UpdateManager, tempfile::TempDir) {
+    let work = tempfile::tempdir().unwrap();
+    let provider = HttpProvider::new(format!("{}/feed/manifest.json", server.base)).unwrap();
+    let keyring = Keyring::from_specs(std::slice::from_ref(&feed.spec)).unwrap();
+    let manager = UpdateManager::new(
+        "demo",
+        "stable",
+        work.path(),
+        Box::new(provider),
+        keyring,
+        None,
+    )
+    .unwrap();
+    (manager, work)
+}
+
+fn route_feed(feed: Arc<Feed>) -> Handler {
+    Arc::new(move |_index, path, _range| match path {
+        "/feed/manifest.json" => Response {
+            status: 200,
+            declared_len: None,
+            body: feed.manifest.clone(),
+        },
+        "/feed/manifest.sig" => Response {
+            status: 200,
+            declared_len: None,
+            body: feed.signature.clone(),
+        },
+        "/feed/payload.bin" | "/feed/mirror.bin" => Response {
+            status: 200,
+            declared_len: None,
+            body: feed.payload.clone(),
+        },
+        _ => Response {
+            status: 404,
+            declared_len: None,
+            body: b"not found".to_vec(),
+        },
+    })
+}
+
+#[test]
+fn http_feed_checks_and_stages_a_file() {
+    let payload = b"http payload v2".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+}
+
+#[test]
+fn http_download_resumes_with_range() {
+    let payload: Vec<u8> = (0..8192u32).map(|value| (value % 251) as u8).collect();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let handler_feed = Arc::clone(&feed);
+    let payload_hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&payload_hits);
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            let hit = counter.fetch_add(1, Ordering::SeqCst);
+            if hit == 0 && range.is_none() {
+                let half = handler_feed.payload.len() / 2;
+                return Response {
+                    status: 200,
+                    declared_len: Some(handler_feed.payload.len()),
+                    body: handler_feed.payload[..half].to_vec(),
+                };
+            }
+            let offset = range.unwrap_or(0) as usize;
+            return Response {
+                status: if range.is_some() { 206 } else { 200 },
+                declared_len: None,
+                body: handler_feed.payload[offset..].to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+    assert!(
+        payload_hits.load(Ordering::SeqCst) >= 2,
+        "expected a range retry"
+    );
+}
+
+#[test]
+fn http_stage_falls_back_to_a_mirror() {
+    let payload = b"mirror payload".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({ "mirrors": ["mirror.bin"] })));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            return Response {
+                status: 500,
+                declared_len: None,
+                body: b"boom".to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+}
+
+#[test]
+fn http_stage_rejects_a_hash_mismatch() {
+    let payload = b"expected payload".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            Response {
+                status: 200,
+                declared_len: None,
+                body: b"tampered payload".to_vec(),
+            }
+        } else {
+            feed_route(index, path, range)
+        }
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::HashMismatch);
+}
+
+#[test]
+fn http_feed_requires_a_trusted_signature() {
+    let payload = b"payload".to_vec();
+    let mut feed = build_feed(&payload, json!({}));
+    feed.signature = b"bm90IGEgc2lnbmF0dXJl".to_vec();
+    let feed = Arc::new(feed);
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::SignatureInvalid);
+}

@@ -30,3 +30,6 @@ serde_json.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 serde_json.workspace = true
+relayup-core.workspace = true
+flate2.workspace = true
+tar.workspace = true

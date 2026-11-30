@@ -24,6 +24,9 @@ clap = { version = "4.5", features = ["derive"] }
 fs2 = "0.4"
 libc = "0.2"
 tempfile = "3"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+flate2 = "1"
+tar = "0.4"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
