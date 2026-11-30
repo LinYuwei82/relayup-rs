@@ -160,6 +160,24 @@ pub fn sanitize_product(product: &str) -> String {
     value
 }
 
+pub fn sanitize_nonce(nonce: &str) -> String {
+    let mut value: String = nonce
+        .chars()
+        .take(32)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if value.is_empty() {
+        value.push_str("run");
+    }
+    value
+}
+
 pub fn copy_file_limited(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> {
     let meta = fs::metadata(src)?;
     if !meta.is_file() {

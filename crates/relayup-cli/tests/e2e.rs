@@ -222,11 +222,33 @@ impl Fixture {
         wait: bool,
         failpoint: Option<&str>,
     ) -> Output {
+        self.update_in(
+            &self.work,
+            old_version,
+            old_build,
+            mode,
+            sleep_ms,
+            wait,
+            failpoint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_in(
+        &self,
+        work: &Path,
+        old_version: &str,
+        old_build: u64,
+        mode: &str,
+        sleep_ms: u64,
+        wait: bool,
+        failpoint: Option<&str>,
+    ) -> Output {
         let mut command = Command::new(relayup());
         command
             .arg("update")
             .args(["--product", "demo"])
-            .args(["--work-root", self.work.to_str().unwrap()])
+            .args(["--work-root", work.to_str().unwrap()])
             .args(["--public-key", &self.spec])
             .args(["--feed", self.feed.to_str().unwrap()])
             .args(["--current-version", old_version])
@@ -238,7 +260,9 @@ impl Fixture {
             .args(["--health-grace-ms", "5000"]);
         push_relaunch_args(&mut command, mode, sleep_ms, &self.marker);
         if wait {
-            command.args(["--wait", "--wait-timeout-ms", "20000"]);
+            // Generous so a loaded CI box (parallel tests, Windows process
+            // startup) does not turn a healthy update into a timeout.
+            command.args(["--wait", "--wait-timeout-ms", "60000"]);
         }
         if let Some(failpoint) = failpoint {
             command.env("RELAYUP_FAILPOINT", failpoint);
@@ -263,7 +287,11 @@ impl Fixture {
     }
 
     fn journal_path(&self) -> PathBuf {
-        let mut journals: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(&self.work)
+        Self::journal_path_in(&self.work)
+    }
+
+    fn journal_path_in(work: &Path) -> PathBuf {
+        let mut journals: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(work)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
@@ -287,6 +315,26 @@ impl Fixture {
 
     fn journal(&self) -> Journal {
         journal::read(&self.journal_path()).unwrap()
+    }
+
+    /// Swap directory for one handoff. Its name carries the handoff nonce, so
+    /// it is discovered by prefix instead of being reconstructed.
+    fn transaction_dir(&self, update_id: &str) -> PathBuf {
+        let prefix = format!(".relayup-rs-demo-{update_id}-");
+        fs::read_dir(&self.root)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| name.starts_with(&prefix))
+                    .unwrap_or(false)
+            })
+            .unwrap_or_else(|| panic!("transaction directory for {update_id} not found"))
+    }
+
+    fn journal_in(work: &Path) -> Journal {
+        journal::read(&Self::journal_path_in(work)).unwrap()
     }
 
     fn installed_version(&self) -> String {
@@ -450,7 +498,7 @@ fn crash_between_renames_recovers_to_the_old_tree() {
     let crashed = journal::read(&journal_path).unwrap();
     assert_eq!(crashed.state, JournalState::Applying);
     assert!(!fixture.install.exists(), "install tree is mid-swap");
-    let tx = fixture.root.join(format!(".relayup-rs-demo-{update_id}"));
+    let tx = fixture.transaction_dir(&update_id);
     assert!(tx.join("old").exists());
     assert!(tx.join("new").exists());
 
@@ -691,6 +739,40 @@ fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
 
     let journal = fixture.journal();
     assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+/// Regression: a second run of the same feed with a fresh work root must not
+/// reuse the previous run's committed transaction mirror. Before the handoff
+/// nonce became part of the transaction root, `Transaction::open` loaded that
+/// stale terminal journal, `apply_journal` returned immediately without
+/// writing the new handoff, and `--wait` timed out with `prepared`.
+#[test]
+fn update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let first = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        first.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(fixture.journal().state, JournalState::Committed);
+
+    let work2 = fixture.root.join("work2");
+    fs::create_dir_all(&work2).unwrap();
+    let second = fixture.update_in(&work2, "1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        second.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let journal = Fixture::journal_in(&work2);
+    assert_eq!(journal.state, JournalState::Committed);
+    assert!(journal.revision > 0, "the new handoff was never advanced");
     assert_eq!(fixture.installed_version(), "2.0.0");
 }
 

@@ -1,5 +1,5 @@
 use crate::error::{Error, ErrorCode, Result};
-use crate::fsutil::{safe_relative_path, sanitize_product};
+use crate::fsutil::{safe_relative_path, sanitize_nonce, sanitize_product};
 use crate::manifest::InstallMode;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -125,16 +125,21 @@ impl ApplyPolicy {
         Ok(())
     }
 
-    pub fn transaction_root(&self, update_id: &str) -> PathBuf {
+    /// Root of the swap area. The handoff nonce keeps one update run from
+    /// reusing a previous run's journal directory: `update_id` only covers the
+    /// manifest and signature, so identical feeds produce identical ids across
+    /// runs, and a stale committed mirror would otherwise hide the new handoff.
+    pub fn transaction_root(&self, update_id: &str, handoff_nonce: &str) -> PathBuf {
         let parent = self
             .install_root
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.install_root.clone());
         parent.join(format!(
-            ".relayup-rs-{}-{}",
+            ".relayup-rs-{}-{}-{}",
             sanitize_product(&self.product),
-            update_id
+            update_id,
+            sanitize_nonce(handoff_nonce)
         ))
     }
 

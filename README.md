@@ -92,14 +92,16 @@ JSON
 
 ### 回滚演示
 
-把新版本换上去后，新程序要主动报健康（`ready`）。若它报 `failure` 或超时，更新器会**自动回滚**，无需人工命令。用一个全新的 `ROOT`（不要复用已经提交过的工作目录）重复上面的步骤 1–5，只把第 5 步的 relaunch 参数改成失败模式：
+把新版本换上去后，新程序要主动报健康（`ready`）。若它报 `failure` 或超时，更新器会**自动回滚**，无需人工命令。换一个干净的 work root（例如把第 5 步的 `--work-root "$ROOT/work"` 改成 `"$ROOT/work2"`），重复上面的步骤 1–5，只把 relaunch 参数改成失败模式：
 
 ```bash
-# 与上面相同，只增加这一组参数：
---relaunch-arg --health-mode --relaunch-arg failure
+# 与第 5 步相同，但换一个 work root，并加上失败模式参数
+WORK2="$ROOT/work2"
+#   --work-root "$WORK2" \
+#   --relaunch-arg --health-mode --relaunch-arg failure \
 
 # 更新结束后查看 journal
-"$CLI" status --journal "$ROOT"/work/journal-*.json
+"$CLI" status --journal "$WORK2"/journal-*.json
 # state: rolled_back, health_passed: false
 ```
 

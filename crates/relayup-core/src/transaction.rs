@@ -57,7 +57,7 @@ impl Transaction {
                 ),
             ));
         }
-        let root = policy.transaction_root(&journal.update_id);
+        let root = policy.transaction_root(&journal.update_id, &journal.health_nonce);
         let journal_dir = root.join("journal");
         fs::create_dir_all(&journal_dir)?;
         let journal_path = journal_dir.join("journal.json");

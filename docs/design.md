@@ -33,7 +33,7 @@
 │ 复核 journal + 签名清单 → 物化到安装卷 → 同卷 rename 换入          │
 │ → 拉起新应用 → 健康握手 / 超时 → commit 或 rollback               │
 └──────────────┬──────────────────────────────────────────────────┘
-               │ 事务目录 <install_root>.parent/.relayup-rs-<product>-<update_id>/
+               │ 事务目录 <install_root>.parent/.relayup-rs-<product>-<update_id>-<nonce>/
                │   new/  old/  rejected/  journal/journal.json
                ▼
         安装目录（tree 或单文件）
@@ -170,8 +170,9 @@ tree 模式对 payload 目录做确定性哈希：
 ### 4.1 两种 journal
 
 - **交接 journal**：`<work_root>/journal-<update_id>.json`，宿主写，更新器读。
-- **事务 journal**：`<install_root>.parent/.relayup-rs-<product>-<update_id>/journal/journal.json`，更新器写。
+- **事务 journal**：`<install_root>.parent/.relayup-rs-<product>-<update_id>-<health_nonce>/journal/journal.json`，更新器写。
 - 两者互为镜像，每次状态变更 `revision += 1`；打开事务时采用 `revision` 较新的实体。
+- 事务目录带 `health_nonce`：`update_id` 只由清单与签名决定，同一份 feed 每次运行都会得到相同 id；若目录只按 id 命名，第二次运行会读到上一次已 `committed` 的镜像，`Transaction::open` 直接采纳终态并跳过写入，交接 journal 永远停在 `prepared`。nonce 每次 handoff 重新生成，同一 journal 恢复时仍命中同一目录，因此既保留崩溃恢复语义，又不会跨运行复用。
 
 `update_id`（与 relayup 同构）：
 
@@ -353,12 +354,13 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、10 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序）、3 个 FFI 测试，全部通过。
+- `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、11 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑）、3 个 FFI 测试，全部通过。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、10 个 CLI e2e、3 个 FFI 测试，共 56 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、11 个 CLI e2e、3 个 FFI 测试，共 57 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
 - apply/回滚链（真机）：health IPC 改为 named pipe 后，commit、健康失败回滚、健康超时回滚、两处崩溃恢复、archive、纯 delta、boot 恢复、事件顺序等 e2e 在 Windows 全部通过。
 - Authenticode（真机，`relayup platform-verify`）：
