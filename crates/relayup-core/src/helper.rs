@@ -15,8 +15,9 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Trusted helper configuration. In a real deployment this file is owned by
 /// root/Administrator and is never derived from a journal or a client request.
-/// `load` only rejects group/other-writable files on Unix; ownership of the
-/// file itself is a deployment responsibility and is not verified here.
+/// `load` enforces that ownership (Unix uid 0; Windows SYSTEM, Administrators,
+/// or the current elevated user). `load_with_owner_check(path, false)` is the
+/// explicit development/test bypass and must not be used in production.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelperConfig {
     #[serde(default = "default_schema")]
@@ -72,10 +73,18 @@ fn default_max_payload_files() -> u64 {
 
 impl HelperConfig {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_owner_check(path, true)
+    }
+
+    /// Loads a helper config. `require_owner = false` is only for development
+    /// and tests that run with a config owned by a non-root/non-admin account;
+    /// production callers must use [`HelperConfig::load`].
+    pub fn load_with_owner_check(path: &Path, require_owner: bool) -> Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode();
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = std::fs::metadata(path)?;
+            let mode = meta.permissions().mode();
             if mode & 0o022 != 0 {
                 return Err(Error::new(
                     ErrorCode::PermissionDenied,
@@ -86,7 +95,40 @@ impl HelperConfig {
                     ),
                 ));
             }
+            if require_owner && meta.uid() != 0 {
+                return Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "helper",
+                    format!(
+                        "helper config {} must be owned by root (uid 0), got uid {}",
+                        path.display(),
+                        meta.uid()
+                    ),
+                ));
+            }
         }
+        #[cfg(windows)]
+        {
+            if require_owner {
+                let owner = platform::file_owner_sid(path)?;
+                let current = platform::process_user_sid()?;
+                let trusted = owner.eq_ignore_ascii_case("S-1-5-18")
+                    || owner.eq_ignore_ascii_case("S-1-5-32-544")
+                    || owner.eq_ignore_ascii_case(&current);
+                if !trusted {
+                    return Err(Error::new(
+                        ErrorCode::PermissionDenied,
+                        "helper",
+                        format!(
+                            "helper config {} must be owned by SYSTEM, Administrators, or the current elevated user (owner {owner})",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = require_owner;
         let raw = read_limited(path, MAX_CONFIG_BYTES)?;
         let config: Self = serde_json::from_slice(&raw).map_err(|error| {
             Error::new(
@@ -491,11 +533,12 @@ mod platform {
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         GetTokenInformation, LookupAccountNameW, RevertToSelf, TokenElevation, TokenUser,
-        PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -859,6 +902,62 @@ mod platform {
         sid_to_string(user.User.Sid)
     }
 
+    pub(super) fn process_user_sid() -> Result<String> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+        let mut needed = 0u32;
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(last_error("GetTokenInformation"));
+        }
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        sid_to_string(user.User.Sid)
+    }
+
+    pub(super) fn file_owner_sid(path: &Path) -> Result<String> {
+        let name = wide(&path.to_string_lossy());
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "helper",
+                format!(
+                    "cannot read owner of helper config {} (win32 error {status})",
+                    path.display()
+                ),
+            ));
+        }
+        let result = sid_to_string(owner);
+        unsafe { LocalFree(descriptor as _) };
+        result
+    }
+
     pub(super) fn account_sid(account: &str) -> Result<String> {
         let name = wide(account);
         let mut sid_len = 0u32;
@@ -1075,5 +1174,46 @@ mod windows_tests {
             }
         }
         panic!("named pipe helper did not come up: {last}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_config(dir: &Path) -> PathBuf {
+        let path = dir.join("helper.json");
+        let config = serde_json::json!({
+            "schema": 1,
+            "socket_path": dir.join("helper.sock"),
+            "allowed_uid": unsafe { libc::geteuid() },
+            "product": "demo",
+            "install_root": dir.join("install"),
+            "work_root": dir.join("work"),
+            "relaunch_exe": "demo-app",
+            "manifest_public_keys": ["test-key=AAAA"],
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[test]
+    fn helper_config_requires_root_owner_and_allows_explicit_bypass() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path());
+        let error = HelperConfig::load(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(
+            error.message.contains("owned by root"),
+            "unexpected error: {}",
+            error.message
+        );
+        let config = HelperConfig::load_with_owner_check(&path, false).unwrap();
+        assert_eq!(config.product, "demo");
     }
 }

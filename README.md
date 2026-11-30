@@ -9,6 +9,7 @@
 - 一个 **Rust 库 + CLI**（`relayup-core` / `relayup-cli`），不是现成的安装器 UI。
 - 更新过程与主程序**进程隔离**：`relayup update` 只负责检查、暂存和写 handoff journal，真正的换入由独立的 `relayup-updater` 进程完成。
 - 安装实体只有两种粒度：整棵目录树（`install_mode: "tree"`）或单个可执行文件（`install_mode: "file"`）。
+- 支持首次安装（没有旧版实体，如 `install_root` 不存在或 file 模式下为空目录）：健康失败会保留新实体并把 journal 置为 `rolled_back`，不会卡在 `rollback_pending`。
 - 信任锚是**清单的 Ed25519 签名 + 产物 SHA-256**；平台签名（macOS codesign、Windows Authenticode）只是附加信号，缺失时降级为 `verified:false`，不会单独放行更新。
 - 清单里的 `artifact.url` / `signature_url` 可以是相对 feed 的路径，也可以是绝对 `https://`；绝对 `http://` 只允许 `localhost` / `127.0.0.1`，其他主机直接拒绝。
 
@@ -146,15 +147,15 @@ $DEMO = "..\.relayup-rs-target\debug\relayup-demo-app.exe"
 # 哈希用 (Get-FileHash -Algorithm SHA256 $DEMO).Hash.ToLower()
 ```
 
-helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowed_account`，且 `relayup-helper serve` 必须由管理员服务或“最高权限”计划任务启动（普通令牌会被拒绝）。
+helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowed_account`，且 `relayup-helper serve` 必须由管理员服务或“最高权限”计划任务启动（普通令牌会被拒绝）。配置文件默认要求 root/Administrator 属主；非 root 的本地开发/测试需显式加 `--allow-insecure-config-owner`。
 
 ## 支持的平台与验证状态
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 67 项全绿；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 69 项全绿（含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 65 项全绿（真机此前 60 项）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 69 项全绿；`codesign` + `spctl` 平台签名校验可用 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 69 项全绿（CI 计数待新提交流水线刷新；含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 65 项全绿（真机此前 60 项；CI 计数待新提交流水线刷新）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
 **CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
@@ -162,17 +163,22 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 **不在范围内（探索项目明确不追的生产特性）：**
 
 - Windows 服务安装/服务包装、Linux systemd 托管：产品化部署形态由 C++ 主线负责。
-- `archive: true` 只支持 tar / tar.gz，zip 解包不做。
-- 树级二进制增量：树更新回退全量，只保留单文件 delta 作为验证对象。
+- `archive: true` 只支持 tar / tar.gz / `.tgz`，zip 解包不做。
+- 树级二进制增量：更新路径回退全量，只使用单文件 RLDP2 delta；树级增量有独立实验实现（`tree_delta.rs` + example），但未接入 updater。
 - 更新器自更新。
 - 真实 CA 代码签名证书与 macOS 公证：生产分发与信任链流程不在探索范围（Authenticode 已用自签根验证逻辑）。
 - 生产 CDN 接入与生产 OSS 5xx 演练：生产环境验证由主线承担；本地 nginx 与故障注入已覆盖缓存、Range、续传和重试机制。
 
-**仍待验证的已知边界：**
+**已知边界与实现限制：**
 
 - Linux root 提权下的安装矩阵未覆盖；Windows 只在普通提权令牌 + `Program Files` 场景实测。
 - helper 从 SSH 会话启动会随会话退出，需要服务或计划任务托管（托管形态本身不在范围内）。
-- `HelperConfig` 属主未校验：Unix 只拒绝 group/other 可写（`mode & 0o022`），不检查属主是否为 root；Windows 只按 `allowed_account` 校验客户端 SID，也不检查配置文件属主。文件由部署方保证归属。
+- `HelperConfig` 属主默认强制：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；开发测试可用 `relayup-helper serve --allow-insecure-config-owner` 显式绕过（启动时打印警告）。Unix 仍拒绝 group/other 可写文件。
+- Unix 的 `HelperConfig` 必须显式配置 `allowed_uid`（Windows 对应 `allowed_account`），否则启动校验失败。
+- `minimum_os` 只解析不执行：check 实际只做架构过滤，不会因为清单里的最低系统版本拒绝更新。
+- 设备身份与防降级状态按 work root 共享：`update-state.json` 只有 `device_id` 和 `highest_build`，不带 product；复用同一 work root 会共享两者，换 work root 会重新生成 device_id（rollout 分桶随之变化）并重置 highest_build。
+- HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持，HTTP 会返回 `Unsupported`。
+- Windows 若把 updater 放进“退出即杀”的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job，否则可能中途被杀。
 - Windows 的 `process::start_id` 返回空字符串，PID 复用防护目前只在 Linux/macOS 有实际值。
 
 ## 里程碑

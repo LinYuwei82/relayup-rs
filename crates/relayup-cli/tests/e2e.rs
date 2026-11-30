@@ -1,4 +1,4 @@
-use relayup_core::hash::{sha256_bytes, sha256_tree};
+use relayup_core::hash::{sha256_bytes, sha256_file, sha256_tree};
 use relayup_core::journal::{self, Journal, JournalState};
 use relayup_core::process;
 use serde_json::{json, Value};
@@ -98,6 +98,44 @@ impl Fixture {
                 "size": 0,
                 "sha256": tree_hash,
                 "install_mode": "tree"
+            }
+        });
+        fs::write(
+            self.feed.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        run_ok(Command::new(relayup()).args([
+            "sign",
+            "--key",
+            self.root.join("keys/release.secret").to_str().unwrap(),
+            "--input",
+            self.feed.join("manifest.json").to_str().unwrap(),
+            "--output",
+            self.feed.join("manifest.sig").to_str().unwrap(),
+        ]));
+    }
+
+    fn publish_file(&self, version: &str, build: u64) {
+        let payload = self.feed.join("demo-app");
+        copy_app(&demo_app(), &payload);
+        let size = fs::metadata(&payload).unwrap().len();
+        let hash = sha256_file(&payload).unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "product": "demo",
+            "version": version,
+            "build": build,
+            "channel": "stable",
+            "rollout": 100,
+            "key_id": "test-key",
+            "signature_url": "manifest.sig",
+            "release_notes": format!("demo {version}"),
+            "artifact": {
+                "url": "demo-app",
+                "size": size,
+                "sha256": hash,
+                "install_mode": "file"
             }
         });
         fs::write(
@@ -482,6 +520,36 @@ fn health_failure_rolls_back_to_the_old_tree() {
     );
 }
 
+/// First install has no `old` entity. A health failure must keep the new
+/// entity in place and terminate the journal, instead of moving it to
+/// `rejected` and leaving an empty install root stuck in `rollback_pending`.
+#[test]
+fn first_install_health_failure_keeps_the_new_entity_and_terminates() {
+    let fixture = Fixture::new();
+    fixture.publish_file("2.0.0", 2);
+
+    let output = fixture.update("1.0.0", 1, "failure", 0, true, None);
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::RolledBack);
+    assert!(!journal.health_passed);
+    assert!(
+        fixture.install.join("demo-app").exists(),
+        "first-install failure must keep the new entity"
+    );
+    assert_eq!(
+        fs::read_dir(&fixture.install).unwrap().count(),
+        1,
+        "install root should contain only the preserved entity"
+    );
+}
+
 #[test]
 fn health_timeout_waits_then_rolls_back() {
     let fixture = Fixture::new();
@@ -662,7 +730,12 @@ fn privileged_helper_applies_the_handoff() {
     }
 
     let mut helper = Command::new(helper_bin())
-        .args(["serve", "--config", config_path.to_str().unwrap()])
+        .args([
+            "serve",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--allow-insecure-config-owner",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -740,7 +813,12 @@ fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     let mut helper = Command::new(helper_bin())
-        .args(["serve", "--config", config_path.to_str().unwrap()])
+        .args([
+            "serve",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--allow-insecure-config-owner",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()

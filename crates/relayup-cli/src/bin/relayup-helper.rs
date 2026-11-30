@@ -20,6 +20,9 @@ enum Command {
     Serve {
         #[arg(long)]
         config: PathBuf,
+        /// Development/test only: skip the config file ownership check.
+        #[arg(long)]
+        allow_insecure_config_owner: bool,
     },
 }
 
@@ -34,7 +37,10 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { config } => {
+        Command::Serve {
+            config,
+            allow_insecure_config_owner,
+        } => {
             // The Windows helper must come from an elevated service or a
             // "highest privileges" scheduled task; refusing to serve from a
             // normal token keeps the named pipe out of an unelevated process.
@@ -46,7 +52,13 @@ fn run() -> Result<()> {
                     "relayup-helper must run elevated on Windows",
                 ));
             }
-            let config = HelperConfig::load(&config)?;
+            if allow_insecure_config_owner {
+                eprintln!(
+                    "relayup-helper: WARNING: helper config owner check disabled (development/test only)"
+                );
+            }
+            let config =
+                HelperConfig::load_with_owner_check(&config, !allow_insecure_config_owner)?;
             helper::serve(&config)
         }
     }

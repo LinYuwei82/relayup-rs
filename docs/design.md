@@ -4,7 +4,7 @@
 
 项目定位是**探索项目、不追生产特性**：主线是 C++ 的 relayup，本仓库是它的设计验证场，增量、签名这类高风险方案先在这里用 Rust 试错；当前代码不是生产组件。
 
-本文档描述当前实现（v0.1）的模块划分、清单与签名、journal 状态机、helper 进程模型、平台范围与验证基线。HTTP、受控 tar/tar.gz 解包、单文件 delta、特权 helper、`relayup-boot` 与最小 C ABI 均已实现；树级增量、zip、更新器自更新等明确不在范围内。
+本文档描述当前实现（v0.1）的模块划分、清单与签名、journal 状态机、helper 进程模型、平台范围与验证基线。HTTP、受控 tar/tar.gz 解包、单文件 delta、特权 helper、`relayup-boot` 与最小 C ABI 均已实现；树级增量有独立实验模块但未接入更新路径，zip、更新器自更新等明确不在范围内。
 
 约束：
 
@@ -58,7 +58,7 @@
 | `health` | `relayup-core::health` | **已实现** | ready/failure 认证 IPC；macOS/Linux 用 Unix domain socket，Windows 用 named pipe。 |
 | `provider` | `relayup-core::provider` | **已实现** | `UpdateProvider` trait；`FileProvider` 与 `HttpProvider`（HTTPS、镜像回退、Range 续传、重试、大小上限）均可用。 |
 | `helper_protocol` | `relayup-core::helper` | **要** | helper protocol 2 已实现：Unix socket（`SO_PEERCRED`/`LOCAL_PEERCRED`）与 Windows named pipe（impersonation + SID 比对）。Windows 需由服务/计划任务以管理员身份启动，helper 自身也会拒绝非提权令牌。 |
-| `delta` / `binary_delta` | `relayup-core::delta` | **已实现（单文件）** | 自研有界 RLDP2 补丁：base/target 哈希、输出上限；只用于 `install_mode: "file"`，树级增量不做、回退全量。 |
+| `delta` / `binary_delta` | `relayup-core::delta` | **已实现（单文件）** | 自研有界 RLDP2 补丁：base/target 哈希、输出上限；只用于 `install_mode: "file"`。树级增量是独立实验模块（`tree_delta.rs` + example），未接入更新路径，生产路径回退全量。 |
 | `archive` | `relayup-core::archive` | **已实现（tar/tar.gz）** | 受控解包，拒绝链接与越界路径，限制 `expanded_size` 与文件数；zip 返回 `Unsupported`。 |
 | installer UI / `webview_ui` | 不实现 | **不在范围** | UI 属于宿主关注点；框架只暴露状态与事件。 |
 | `bootstrap` | `relayup-boot` | **已实现（最小）** | 监督应用、早期退出后恢复 journal、`--recover-pending` 扫描未完成 handoff；稳定 bootstrapper 不在范围内。 |
@@ -129,7 +129,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 - `artifact.install_mode`：`tree`（默认）或 `file`。
 - `artifact.mirrors`：HTTP provider 的回退镜像，按顺序尝试。
 - `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；哈希不匹配、补丁不可用或 `install_mode: "tree"` 时回退全量 `artifact.url`。当前仅 `FileProvider` 实现 `stage_delta`；`HttpProvider` 未覆盖该 trait 方法（默认 `Ok(None)`），所以 HTTP/HTTPS feed 一律回退全量。
-- `artifact.archive` / `expanded_size`：`archive=true` 仅支持 tar / tar.gz 的受控解包，`expanded_size` 用于解包上限；zip 返回 `Unsupported`。
+- `artifact.archive` / `expanded_size`：`archive=true` 仅支持 tar / tar.gz / `.tgz` 的受控解包，`expanded_size` 用于解包上限；zip 返回 `Unsupported`。HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持。
 
 ### 3.2 签名方案
 
@@ -191,6 +191,8 @@ SHA256("relayup-rs/update-id/v1"
 
 journal 只描述已签名更新和恢复状态，**不保存** `install_root`、staging/backup 路径或启动参数；这些来自可信 `ApplyPolicy`。因此篡改 journal 路径不能扩大写权限。
 
+- **状态文件**：`<work_root>/update-state.json` 只保存 `device_id` 与 `highest_build`，不带 product；设备身份、rollout 分桶和防降级记忆都按 work root 共享。复用同一 work root 会共享这两项，换 work root 会重新生成 device_id（rollout 分桶随之变化）并重置 highest_build。`highest_build` 只在更新真正判定为 available 后写入。
+
 ### 4.2 状态
 
 ```text
@@ -212,7 +214,7 @@ applied / health_wait / health_passed 失败
 | `health_passed` | ready 已验证且已持久化 | 直接提交（ack 丢失也不会误回滚） |
 | `committed` | 新版本健康且提交完成 | 幂等（终态） |
 | `rollback_pending` | 需要恢复旧版，可能被存活进程阻塞 | 可重复恢复；不强杀业务进程 |
-| `rolled_back` | 旧版已恢复 | 终态 |
+| `rolled_back` | 旧版已恢复；首次安装没有旧版时保留新实体 | 终态 |
 
 ### 4.3 换入与回滚不变量
 
@@ -220,6 +222,7 @@ applied / health_wait / health_passed 失败
 - 目录换入：`install → old`，然后 `new → install`。
 - 单文件换入：同一顺序，目标为 `install_root/relaunch_exe`，`old`/`new` 是对应文件。
 - 回滚不先删除安装根：先把当前新实体改名为 `rejected`，再把 `old` rename 回原位；第二步失败时旧版仍在事务目录，可再次恢复。
+- 首次安装（`old` 缺失）：回滚不移动新实体，保留安装根并直接进入 `rolled_back`；不会留下空目录或停在 `rollback_pending`。
 - `ready` 之前任何失败都不能留下半成品；`new` 只能来自 staging 的完整复核拷贝。
 - 健康通过后，**先持久化 `health_passed`，再回 ack**；ack 丢失时恢复直接提交。
 - 恢复只依据事务实体与已验证状态，不信任路径字符串。
@@ -232,6 +235,7 @@ applied / health_wait / health_passed 失败
 | 安装根哈希 == 目标哈希 | 视为 `applied`，继续健康握手/提交 |
 | 安装根缺失，`old` 存在 | `old → install`，进入 `rolled_back` |
 | 安装根存在且哈希 != 目标，`old` 存在 | `install → rejected`，`old → install`，`rolled_back` |
+| 安装根存在，`old` 缺失（首次安装失败或 `old` 已恢复） | 保留安装根，进入 `rolled_back` |
 | 安装根缺失，`old` 缺失，`new` 存在 | `new → install`，视为 `applied`，继续健康 |
 | 安装根缺失，`old`/`new` 都缺失 | 不可恢复，返回 `InvalidJournal`，保留现场 |
 
@@ -258,7 +262,8 @@ applied / health_wait / health_passed 失败
 要点：
 
 - helper 不接受请求中的任意执行路径；`install_root`、`relaunch_exe`、公钥全部来自 root/Administrator 所有的 `HelperConfig`。
-- `HelperConfig::load` 的文件校验只覆盖 Unix 的 `mode & 0o022 == 0`（拒绝 group/other 可写），**不校验属主是否为 root**；Windows 侧校验客户端 token SID 与 `allowed_account`，同样不校验配置文件属主。文件归属由部署方保证。
+- `HelperConfig::load` 默认强制属主：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；Unix 仍拒绝 group/other 可写（`mode & 0o022`）。开发/测试可显式使用 `relayup-helper serve --allow-insecure-config-owner`（或 `HelperConfig::load_with_owner_check(path, false)`）绕过属主校验，绕过时启动打印警告。
+- `HelperConfig` 在 Unix 必须显式配置 `allowed_uid`，在 Windows 必须配置 `allowed_account` 且 `socket_path` 为 `\\.\pipe\...`；缺失即拒绝启动。
 - 请求只携带更新实体（journal）和 payload 引用；helper 复制到自己的事务目录后重新校验，避免用户可写 staging 直接 rename 到系统目录。
 - 平台形态：
   - macOS：Unix domain socket，`LOCAL_PEERCRED` 校验客户端 uid。
@@ -352,7 +357,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 
 - **M0（已完成）**：workspace、本地 file feed、Ed25519、全量 tree/file 事务、健康握手、回滚、崩溃恢复、CLI、文档、macOS e2e。
 - **M1（已完成）**：`HttpProvider`（HTTPS、镜像回退、Range 续传、超时与 5xx/传输错误重试、大小上限）、`AutoCheckScheduler`（interval + jitter + check-on-start）、CLI feed URL 与 `--repeat-seconds`。
-- **M2（已完成，zip 不在范围）**：`archive`（tar/tar.gz 受控解包，拒绝链接/越界路径，`expanded_size` 与文件数上限）；`delta` 为自研有界 RLDP2 二进制补丁（base/target 哈希、输出上限），用于**单文件安装模式**，树级增量不在范围内并回退全量；zip 解包返回 `Unsupported`。
+- **M2（已完成，zip 不在范围）**：`archive`（tar/tar.gz/`.tgz` 受控解包，拒绝链接/越界路径，`expanded_size` 与文件数上限）；`delta` 为自研有界 RLDP2 二进制补丁（base/target 哈希、输出上限），用于**单文件安装模式**；树级增量有独立实验模块（`tree_delta.rs` + example）但未接入更新路径，生产路径回退全量；zip 解包返回 `Unsupported`。
 - **M3（Unix 与 Windows 已实现，自更新不在范围）**：
   - `relayup-helper`：helper protocol 2，受保护 `HelperConfig`（Unix 拒绝 group/other 可写），Unix socket + `SO_PEERCRED`（Linux）/ `LOCAL_PEERCRED`（macOS）客户端校验，Windows named pipe + `ImpersonateNamedPipeClient` 后比对 token SID（`allowed_account` 必填，SDDL 仅放行 SYSTEM/Administrators/该账号），payload 复制后复核哈希再执行事务；`relayup update --helper-socket` 在两端走同一通道。Windows 端 helper 由外部服务/计划任务提权启动，非提权令牌会直接拒绝服务。
   - `relayup-boot`：监督应用、早期退出后恢复 journal、`--recover-pending` 扫描最新未完成 handoff。
@@ -364,7 +369,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：44 个 core 单元测试、6 个 HTTP 集成测试、14 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 67 个全部通过。
+- `cargo test --workspace`：45 个 core 单元测试、6 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 69 个全部通过。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 
 ### 8.2 Windows 真机验证基线
@@ -386,7 +391,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 - `Program Files` 安装（真机）：安装到 `C:\Program Files\...`，由提权 helper 接收中等完整性客户端的 named pipe 请求，journal 到达 `committed`；安装目录 ACL 保持，Windows Defender 事件日志无相关拦截或静默回滚记录。
 - 仍需服务托管：helper 从 SSH 会话直接启动会随会话退出；实际部署需 Windows 服务或“最高权限”计划任务。
 - 仍未实测：真实 CA 代码签名证书、真实 root 提权。
-- 不在范围内：Windows 服务安装/服务包装本身、macOS 公证、zip、树级增量、更新器自更新。
+- 不在范围内：Windows 服务安装/服务包装本身、macOS 公证、zip、更新器自更新；树级增量仅保留实验模块，不接入更新路径。
 
 ### 8.3 Linux 真机验证基线
 

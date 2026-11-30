@@ -477,6 +477,21 @@ impl Transaction {
 
     fn rollback_inner(&mut self) -> Result<()> {
         let install = self.policy.install_entity(self.journal.install_mode);
+        if !self.old_path.exists() {
+            // First install (or a rollback that already restored the old
+            // entity): there is nothing to move back. Keep the install root
+            // untouched so a first-install failure keeps the new entity for
+            // inspection, and let the caller finish in RolledBack instead of
+            // leaving an empty root stuck in RollbackPending.
+            if install.exists() {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "rollback",
+                "old entity is missing and the install root has no entity to preserve",
+            ));
+        }
         if install.exists() {
             fsutil::remove_any(&self.rejected_path)?;
             fs::rename(&install, &self.rejected_path).map_err(|error| {
@@ -487,13 +502,6 @@ impl Transaction {
                 )
                 .with_sys_error(error.raw_os_error().unwrap_or(0))
             })?;
-        }
-        if !self.old_path.exists() {
-            return Err(Error::new(
-                ErrorCode::InvalidJournal,
-                "rollback",
-                "old entity is missing; cannot restore the previous version",
-            ));
         }
         fs::rename(&self.old_path, &install).map_err(|error| {
             Error::new(
