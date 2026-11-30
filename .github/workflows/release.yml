@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            archive: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            archive: zip
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="relayup-rs-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/$name/include"
+          cp target/release/relayup target/release/relayup-updater target/release/relayup-helper target/release/relayup-boot target/release/relayup-demo-app "dist/$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp include/relayup.h "dist/$name/include/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $name = "relayup-rs-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name/include" | Out-Null
+          Copy-Item target/release/relayup.exe,target/release/relayup-updater.exe,target/release/relayup-helper.exe,target/release/relayup-boot.exe,target/release/relayup-demo-app.exe "dist/$name/"
+          Copy-Item README.md,LICENSE-MIT,LICENSE-APACHE "dist/$name/"
+          Copy-Item include/relayup.h "dist/$name/include/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha="sha256sum"
+          else
+            sha="shasum -a 256"
+          fi
+          : > "SHA256SUMS-${{ matrix.target }}.txt"
+          for file in *.tar.gz *.zip; do
+            [ -e "$file" ] || continue
+            $sha "$file" >> "SHA256SUMS-${{ matrix.target }}.txt"
+          done
+          cat "SHA256SUMS-${{ matrix.target }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          ls -l
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: docs/release-notes/${{ github.ref_name }}.md
+          files: dist/*
+          fail_on_unmatched_files: true

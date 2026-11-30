@@ -20,8 +20,11 @@ pub struct HelperConfig {
     #[serde(default = "default_schema")]
     pub schema: u32,
     pub socket_path: PathBuf,
-    /// Only this uid may submit helper requests (Unix SO_PEERCRED).
-    pub allowed_uid: u32,
+    /// Only this uid may submit helper requests (Unix SO_PEERCRED). Optional
+    /// in the file format so Windows configs can omit it; validation requires
+    /// it on Unix.
+    #[serde(default)]
+    pub allowed_uid: Option<u32>,
     /// Only this Windows account may submit helper requests. Required on
     /// Windows, where the peer is identified by impersonating the named-pipe
     /// client and comparing the token SID instead of a uid.
@@ -125,6 +128,16 @@ impl HelperConfig {
                     ErrorCode::InvalidState,
                     "helper",
                     format!("helper socket_path must be a named pipe path, got {pipe}"),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        {
+            if self.allowed_uid.is_none() {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    "helper",
+                    "helper config must set allowed_uid on Unix",
                 ));
             }
         }
@@ -298,7 +311,9 @@ mod platform {
                 Err(_) => continue,
             };
             let response = match peer_uid(&stream) {
-                Ok(uid) if uid == config.allowed_uid => handle_connection(&mut stream, config),
+                Ok(uid) if config.allowed_uid == Some(uid) => {
+                    handle_connection(&mut stream, config)
+                }
                 Ok(uid) => Err(Error::new(
                     ErrorCode::PermissionDenied,
                     "helper",
@@ -964,7 +979,7 @@ mod windows_tests {
         HelperConfig {
             schema: HELPER_CONFIG_SCHEMA,
             socket_path: PathBuf::from(pipe),
-            allowed_uid: 0,
+            allowed_uid: None,
             allowed_account: std::env::var("USERNAME").ok(),
             product: "relayup-test".to_string(),
             install_root: PathBuf::from(r"C:\relayup-test\install"),
@@ -985,6 +1000,42 @@ mod windows_tests {
         let account = std::env::var("USERNAME").unwrap();
         let sid = platform::account_sid(&account).unwrap();
         assert!(sid.starts_with("S-1-"), "{sid}");
+    }
+
+    fn valid_config_json() -> serde_json::Value {
+        let base = std::env::temp_dir();
+        serde_json::json!({
+            "socket_path": unique_pipe(),
+            "allowed_account": std::env::var("USERNAME").unwrap(),
+            "product": "relayup-test",
+            "install_root": base.join("relayup-helper-install").to_string_lossy(),
+            "work_root": base.join("relayup-helper-work").to_string_lossy(),
+            "relaunch_exe": "app.exe",
+            "manifest_public_keys": ["test-key=AAAA"]
+        })
+    }
+
+    #[test]
+    fn config_without_allowed_uid_is_accepted_on_windows() {
+        let raw = valid_config_json();
+        assert!(raw.get("allowed_uid").is_none());
+        let config: HelperConfig = serde_json::from_value(raw).unwrap();
+        assert!(config.allowed_uid.is_none());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn config_without_allowed_account_is_rejected_on_windows() {
+        let mut raw = valid_config_json();
+        raw.as_object_mut().unwrap().remove("allowed_account");
+        let config: HelperConfig = serde_json::from_value(raw).unwrap();
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(
+            error.message.contains("allowed_account"),
+            "{}",
+            error.message
+        );
     }
 
     /// Exercises the named-pipe transport end to end: pipe ACL, client SID
