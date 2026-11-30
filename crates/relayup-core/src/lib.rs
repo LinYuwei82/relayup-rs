@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod signature;
 pub mod state;
 pub mod transaction;
+pub mod tree_delta;
 pub mod version;
 
 pub use error::{Error, ErrorCode, Result};

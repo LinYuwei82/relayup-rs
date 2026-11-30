@@ -25,6 +25,10 @@
 
 差异：relayup-rs 只覆盖核心更新链路；安装器 UI、稳定 bootstrapper 等产品化能力不在探索范围内，由 C++ 主线承担。
 
+## 探索实验
+
+- [树级增量更新](docs/experiments/tree-delta.md)：最小实验验证了按文件增量的包格式、当前树哈希定位、应用校验、断链全量回退和 pre-swap 失败回滚；结论是“可作为可选加速层，不做默认路径”。
+
 ## 快速上手（macOS / Linux）
 
 前提：Rust **1.88+**（MSRV 由依赖决定），以及 `shasum`（macOS）或 `sha256sum`（Linux）。仓库的 `.cargo/config.toml` 把构建产物放在仓库外的 `../.relayup-rs-target`，下面的示例按这个路径取二进制。
@@ -184,7 +188,7 @@ docs/design.md        设计、状态机、安全边界与验证基线
 
 ## CI 与发布
 
-- CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试。
+- CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试，以及 Dependency audit job 运行 `cargo audit`（RustSec Advisory DB）。
 - Release（`.github/workflows/release.yml`）：push `v*` tag 触发三平台构建，打包五个二进制、`include/relayup.h`、README 与许可证，生成 `SHA256SUMS.txt` 并创建 GitHub Release；发行说明取自 `docs/release-notes/<tag>.md`。
 - 首个正式版本为 `v0.1.0`：
 
