@@ -124,7 +124,7 @@ WORK2="$ROOT/work2"
 
 ### 关于目录树模式
 
-`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。本期 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
+`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。当前 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
 
 ### Windows 快速上手
 
@@ -146,7 +146,7 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
 | macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 61 项全绿；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 64 项全绿（含 4 个绝对 URL 与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 64 项全绿（64 项含 4 个绝对 URL 与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
 | Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机） | 60 项全绿；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
@@ -193,7 +193,7 @@ git tag -a v0.1.0 -m "relayup-rs v0.1.0"
 git push github v0.1.0
 ```
 
-Gitee 不运行 GitHub Actions：在 Gitee Releases 手动新建同名 tag，上传 GitHub Release 中的三个压缩包与 `SHA256SUMS.txt`，发行说明复用 `docs/release-notes/v0.1.0.md`。
+Gitee 不运行 GitHub Actions：`v0.1.0` 已通过 Gitee API 创建 Release 并上传同样的三个压缩包与 `SHA256SUMS.txt`；后续版本仍需在 Gitee 单独发布（API 或页面手动均可），发行说明复用 `docs/release-notes/<tag>.md`。
 
 ## 许可证
 
