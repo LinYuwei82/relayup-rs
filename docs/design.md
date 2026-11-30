@@ -360,13 +360,13 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：40 个 core 单元测试、6 个 HTTP 集成测试、12 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断）、3 个 FFI 测试，共 61 个全部通过。
+- `cargo test --workspace`：43 个 core 单元测试、6 个 HTTP 集成测试、14 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试，共 66 个全部通过。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
 - `cargo test --workspace`：真机基线为 38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
-- 新增 4 个 HTTP provider 绝对 URL 单元测试与 2 个 Windows helper 配置测试后，GitHub Actions `windows-latest`（提交 `5ad2d7b`）实测 **44 core + 5 HTTP + 12 e2e + 3 FFI = 64 项全部通过**。
+- 新增树级 delta、4 个绝对 URL 单测、2 个绝对 URL e2e 与 2 个 Windows helper 配置测试后，GitHub Actions `windows-latest`（提交 `19a7510`）实测 **47 core + 5 HTTP + 14 e2e + 3 FFI = 69 项全部通过**。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
@@ -386,7 +386,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：**60 项全部通过**（含 `http_file_payload_is_marked_executable` 与 4 个绝对 URL 单元测试）。
+- `cargo test --workspace`：**65 项全部通过**（含 `http_file_payload_is_marked_executable`、4 个绝对 URL 单元测试与 2 个绝对 URL e2e）。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。

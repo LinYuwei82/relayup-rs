@@ -149,9 +149,9 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 61 项全绿；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 64 项全绿（64 项含 4 个绝对 URL 与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机） | 60 项全绿；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 66 项全绿；`codesign` + `spctl` 平台签名校验可用 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 真机 58 项、CI 69 项全绿（含绝对 URL 单测/端到端与 2 个 Windows helper 配置测试）；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | CI 65 项全绿（真机此前 60 项）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
 **不在范围内（探索项目明确不追的生产特性）：**
