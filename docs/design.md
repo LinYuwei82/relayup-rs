@@ -355,7 +355,7 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断）、3 个 FFI 测试，全部通过。
+- `cargo test --workspace`：36 个 core 单元测试、6 个 HTTP 集成测试、12 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断）、3 个 FFI 测试，共 57 个全部通过。
 
 ### 8.2 Windows 真机验证基线
 
@@ -371,4 +371,27 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
   - 自签名根导入 LocalMachine Root 后 → `verified:true`，`authenticode: ok`（与 `Get-AuthenticodeSignature` 的 Valid 一致）；
   - 签名后追加字节 → `verified:false`（WinVerifyTrust 报 `TRUST_E_NOSIGNATURE`，而不是 bad digest）。
   - 测试用自签名证书与临时产物在验证后已删除，未留在机器上。
-- 仍未实测：非提权 helper 被拒绝的负路径、真实 CA 代码签名证书、Windows 服务/UAC 安装流程、Linux 运行、真实 root 提权、macOS 公证、zip、更新器自更新。
+- 非提权 helper（真机）：以 Medium 完整性级别启动 `relayup-helper serve`，被拒绝服务并返回 `PermissionDenied`，不是静默退出。
+- `Program Files` 安装（真机）：安装到 `C:\Program Files\...`，由提权 helper 接收中等完整性客户端的 named pipe 请求，journal 到达 `committed`；安装目录 ACL 保持，Windows Defender 事件日志无相关拦截或静默回滚记录。
+- 仍需服务托管：helper 从 SSH 会话直接启动会随会话退出；实际部署需 Windows 服务或“最高权限”计划任务。
+- 仍未实测：真实 CA 代码签名证书、Windows 服务安装/服务包装本身、真实 root 提权、macOS 公证、zip、更新器自更新。
+
+### 8.3 Linux 真机验证基线
+
+- 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
+- `cargo test --workspace`：**55 项全部通过**。此后新增的 `http_file_payload_is_marked_executable` 是 Unix-only 测试，尚未在 Linux 重跑（重跑后应为 56）。
+- 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
+- helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
+- 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。
+
+### 8.4 公网 HTTPS 验证基线（`dl.xiaotu.online`）
+
+- 环境：macOS arm64 执行客户端；对象存放于阿里云 OSS bucket `xiaotu-update-sz`（`cn-shenzhen`），只使用隔离前缀 `relayup-test/`。凭据读取本机 `~/.config/xiaotu-updates/.env`，未写入仓库、日志或提交。
+- 证书链：`DigiCert Global Root G2` → `Encryption Everywhere DV TLS CA - G2` → `CN=dl.xiaotu.online`，SAN 含 `dl.xiaotu.online` / `www.dl.xiaotu.online`，`openssl s_client -verify_hostname` 返回 `Verify return code: 0 (ok)`。
+- 边缘层：`dl.xiaotu.online` CNAME 到 `xiaotu-update-sz.oss-cn-shenzhen.aliyuncs.com`；响应 `Server: AliyunOSS`，无 `Age` / `X-Cache` / `Via`，重复 GET 的 `x-oss-request-id` 每次不同，确认是 **OSS 直连而非 CDN**。
+- 缓存头：分别以 `Cache-Control: no-store` 与 `max-age=600` 上传对象，响应原样返回对应值；`If-None-Match` 命中 ETag 返回 `304 Not Modified`；没有边缘缓存可观测。
+- Range：`Range: bytes=0-1048575` 与 `bytes=1048576-` 均返回 `206` 且 `Content-Range` 正确；两段拼接的 SHA-256 与源文件一致。`curl --limit-rate` 中断在 409090 字节后 `curl -C -` 续传返回 `206 Content-Range: bytes 409090-12582911/12582912`，最终哈希一致。
+- 重试：本地故障注入下，503×2 后成功（3 次请求，间隔约 100/200 ms）；持续 503 与连接立即断开均恰好重试 3 次后失败，错误 `retryable=true`。公网侧：不存在的对象返回 `HTTP 404`，0.09 s 失败且不重试；被过滤的 8443 端口耗时 30.36 s（3 × 10 s 连接超时 + 退避）后报 `Network`。生产 OSS 的 5xx 未能主动诱导。
+- 完整链路：相对 `artifact.url` 的清单 + detached Ed25519 签名；`relayup check` 识别 `2.0.0+2`，`relayup update --wait` 经 HTTPS 下载 4,467,600 字节、暂存、换入、重启演示应用并收到健康握手，journal `state=committed`、`health_passed=true`，安装文件 SHA-256 与清单一致。改用 `--health-mode failure` 后 `state=rolled_back`、`health_passed=false`，安装实体恢复为旧版。
+- 过程中发现并修复：HTTP provider 下载的 file payload 在 Unix 上是 0644，换入后重启报 `Permission denied (os error 13)`；`stage_from_http` 现在补齐执行位（`mode | 0o111`），并新增 `http_file_payload_is_marked_executable` 测试。
+- 清理：测试结束后删除 `relayup-test/` 下全部 6 个对象，前缀列表为 0，对应 URL 返回 404。

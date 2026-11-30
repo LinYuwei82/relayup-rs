@@ -142,15 +142,19 @@ helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowe
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 全绿；`codesign` + `spctl` 平台签名校验可用 |
-| Windows 11（x86_64 MSVC，build 26300） | ✅ 已验证（真机） | 38 core + 5 HTTP + 10 CLI e2e + 3 FFI 全绿；named pipe helper、Authenticode、health IPC 均实测 |
-| Linux | ⚠️ 未实测 | 代码路径（Unix socket、`SO_PEERCRED`、`rename` 事务）已实现，但未在 Linux 上运行过测试 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 57 项全绿；`codesign` + `spctl` 平台签名校验可用 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 `192.168.2.200`） | 58 项全绿；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测 |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机） | 55 项全绿（新增 Unix-only 执行位测试后未重跑）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
 **明确未验证 / 未实现的部分：**
 
-- 公网 HTTPS / 多 CDN 链路：`HttpProvider` 只有本地 HTTP 集成测试，未在真实公网 CDN 上验证。
-- Windows：非提权 helper 被拒绝的负路径、真实 CA 代码签名证书、服务/UAC 安装流程未测试。
-- 真实 root/管理员提权下的安装（e2e 用临时目录 + 普通用户/已提权会话）。
+- 公网 CDN 边缘缓存：`dl.xiaotu.online` 当前 CNAME 到 `xiaotu-update-sz.oss-cn-shenzhen.aliyuncs.com`，响应 `Server: AliyunOSS` 且无 `Age` / `X-Cache` / `Via`，是 **OSS 直连、没有 CDN 层**；`Cache-Control` 只作为对象元数据返回，边缘缓存行为无法验证。
+- 生产 OSS 的 5xx 未能主动诱导；5xx 重试（3 次，100/200 ms 退避）用本地故障注入验证，公网侧验证的是连接超时与 404。
+- 真实 CA 代码签名证书（Authenticode 只用自签根导入受信验证过逻辑）。
+- Windows 服务安装/服务包装未做；helper 从 SSH 会话启动会随会话退出，需服务或计划任务托管。
+- Linux root 提权下的安装矩阵未覆盖；Windows 只在普通提权令牌 + `Program Files` 场景实测。
+- 清单 `artifact.url` 只支持相对路径（绝对 URL 会被当相对路径拼接而 404），与设计一致。
 - macOS 公证（notarization）没有纳入 CI。
 - `archive: true` 只支持 tar / tar.gz；zip 返回 `Unsupported`。
 - 树级二进制增量未实现（单文件 delta 可用，树更新回退全量）。
