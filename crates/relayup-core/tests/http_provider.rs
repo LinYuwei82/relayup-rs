@@ -200,6 +200,25 @@ fn http_feed_checks_and_stages_a_file() {
     assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
 }
 
+#[cfg(unix)]
+#[test]
+fn http_file_payload_is_marked_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let payload = b"executable payload".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    let mode = std::fs::metadata(&staged.payload)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0, "staged file payload must be executable");
+}
+
 #[test]
 fn http_download_resumes_with_range() {
     let payload: Vec<u8> = (0..8192u32).map(|value| (value % 251) as u8).collect();

@@ -256,7 +256,20 @@ impl HttpProvider {
                 Some(&artifact.sha256),
                 limits.max_bytes,
             ) {
-                Ok(()) => return Ok(destination),
+                Ok(()) => {
+                    // HTTP does not carry Unix modes; a file payload is the
+                    // executable that will be relaunched, so make it runnable.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let permissions = fs::metadata(&destination)?.permissions();
+                        fs::set_permissions(
+                            &destination,
+                            fs::Permissions::from_mode(permissions.mode() | 0o111),
+                        )?;
+                    }
+                    return Ok(destination);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
