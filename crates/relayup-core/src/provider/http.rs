@@ -12,7 +12,8 @@ const MAX_ATTEMPTS: u32 = 3;
 
 /// HTTPS/HTTP feed. Relative `artifact.url`, `artifact.mirrors` and
 /// `signature_url` values are resolved against the manifest URL, matching the
-/// file provider's "safe relative path" rule.
+/// file provider's "safe relative path" rule. Absolute `https://` URLs are
+/// used as-is; absolute `http://` URLs are only accepted for localhost.
 pub struct HttpProvider {
     manifest_url: String,
     agent: ureq::Agent,
@@ -43,6 +44,9 @@ impl HttpProvider {
     }
 
     fn resolve(&self, relative: &str) -> Result<String> {
+        if let Some(url) = absolute_url(relative)? {
+            return Ok(url);
+        }
         safe_relative_path(relative)?;
         let base = self
             .manifest_url
@@ -372,6 +376,43 @@ impl UpdateProvider for HttpProvider {
     }
 }
 
+fn absolute_url(value: &str) -> Result<Option<String>> {
+    let lower = value.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Ok(None);
+    }
+    let parsed = url::Url::parse(value).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidManifest,
+            "provider",
+            format!("invalid absolute URL {value}: {error}"),
+        )
+    })?;
+    match parsed.scheme() {
+        "https" => Ok(Some(value.to_string())),
+        "http" => match parsed.host_str() {
+            Some("localhost") | Some("127.0.0.1") => Ok(Some(value.to_string())),
+            Some(host) => Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "provider",
+                format!(
+                    "http URL is only allowed for localhost or 127.0.0.1, got host {host}: {value}"
+                ),
+            )),
+            None => Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "provider",
+                format!("http URL has no host: {value}"),
+            )),
+        },
+        scheme => Err(Error::new(
+            ErrorCode::InvalidManifest,
+            "provider",
+            format!("unsupported URL scheme {scheme}: {value}"),
+        )),
+    }
+}
+
 fn part_path(destination: &Path) -> PathBuf {
     let mut value = destination.as_os_str().to_os_string();
     value.push(".part");
@@ -440,5 +481,64 @@ fn http_error(url: &str, error: ureq::Error) -> Error {
             format!("request to {url} failed: {transport}"),
         )
         .retryable(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider() -> HttpProvider {
+        HttpProvider::new("https://dl.example.com/feed/manifest.json").unwrap()
+    }
+
+    #[test]
+    fn absolute_https_url_is_used_as_is() {
+        assert_eq!(
+            provider()
+                .resolve("https://cdn.example.com/app.bin")
+                .unwrap(),
+            "https://cdn.example.com/app.bin"
+        );
+    }
+
+    #[test]
+    fn absolute_localhost_http_url_is_allowed() {
+        assert_eq!(
+            provider().resolve("http://127.0.0.1:8080/app.bin").unwrap(),
+            "http://127.0.0.1:8080/app.bin"
+        );
+        assert_eq!(
+            provider().resolve("http://localhost/app.bin").unwrap(),
+            "http://localhost/app.bin"
+        );
+    }
+
+    #[test]
+    fn absolute_non_localhost_http_url_is_rejected() {
+        for url in [
+            "http://example.com/app.bin",
+            "http://localhost.evil.com/app.bin",
+        ] {
+            let error = provider().resolve(url).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidManifest);
+            assert!(
+                error.message.contains("localhost or 127.0.0.1"),
+                "unexpected message: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn relative_url_is_resolved_against_the_feed() {
+        assert_eq!(
+            provider().resolve("app.bin").unwrap(),
+            "https://dl.example.com/feed/app.bin"
+        );
+        assert_eq!(
+            provider().resolve("sub/app.bin").unwrap(),
+            "https://dl.example.com/feed/sub/app.bin"
+        );
     }
 }

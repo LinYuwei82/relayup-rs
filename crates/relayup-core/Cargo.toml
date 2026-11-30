@@ -17,6 +17,7 @@ ed25519-dalek.workspace = true
 rand.workspace = true
 fs2.workspace = true
 ureq.workspace = true
+url.workspace = true
 flate2.workspace = true
 tar.workspace = true
 

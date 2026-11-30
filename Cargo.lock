@@ -662,6 +662,7 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
+ "url",
  "windows-sys 0.59.0",
 ]
 
