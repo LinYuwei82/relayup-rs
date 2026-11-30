@@ -397,7 +397,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：`9290e7b` 为 **68 项全部通过**（44 core + 6 HTTP + 15 e2e + 3 FFI）；当前工作树新增 HTTP 增量、`minimum_os`、product 状态与流式 delta 用例后的 Linux 计数待流水线刷新。
+- `cargo test --workspace`：提交 `994e7b4` 真机 **79 项全部通过**（53 core + 8 HTTP + 15 e2e + 3 FFI）；此前 `9290e7b` 为 68 项。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，未做 systemd 服务托管；会话结束进程即退出。

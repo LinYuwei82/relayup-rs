@@ -31,7 +31,32 @@ jobs:
       # The absolute-URL e2e only uses http://127.0.0.1; a green matrix does not
       # mean the HTTPS download path is covered by CI (see README).
       - name: Test
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee test-output.log
+      - name: Summarize test counts
+        if: always()
+        shell: bash
+        run: |
+          echo "### ${{ matrix.os }} test counts" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f test-output.log ]; then
+            echo "test output missing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          grep "test result:" test-output.log >> "$GITHUB_STEP_SUMMARY" || true
+          awk '
+            /test result:/ {
+              for (i = 1; i <= NF; i++) {
+                if ($i == "passed;") passed += $(i - 1)
+                if ($i == "failed;") failed += $(i - 1)
+              }
+              suites++
+            }
+            END {
+              printf "\n**Total: %d passed, %d failed across %d test binaries**\n", passed, failed, suites
+            }
+          ' test-output.log | tee -a "$GITHUB_STEP_SUMMARY"
 
   msrv:
     name: MSRV
