@@ -88,7 +88,7 @@ JSON
 "$CLI" status --journal "$ROOT"/work/journal-*.json
 ```
 
-`update` 的 stdout 是一个包含 `update_id`、`journal` 路径和最终 journal 的 JSON；`status` 也能随时把 journal 打印出来。
+`update` 的 stdout 是一个包含 `update_id`、`journal` 路径和最终 journal 的 JSON；`status` 也能随时把 journal 打印出来。更新器是独立进程，stderr 固定落在 `<work_root>/updater-<update_id>.log`（`--wait` 的 JSON 里是 `updater_log`）；它启动即失败或 `--wait` 超时时，journal 的 `updater_failure` 会带上退出码和日志尾部，超时错误本身也会把同样的信息打出来，不需要再翻临时目录。
 
 ### 回滚演示
 

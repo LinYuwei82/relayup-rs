@@ -49,6 +49,8 @@ pub struct HandoffReceipt {
     pub journal_path: PathBuf,
     pub updater_pid: u32,
     pub update_id: String,
+    pub updater_stderr_log: PathBuf,
+    pub updater: std::process::Child,
 }
 
 impl UpdateManager {
@@ -358,6 +360,7 @@ impl UpdateManager {
     ) -> Result<HandoffReceipt> {
         let (_journal, journal_path) = self.prepare_handoff(staged, policy)?;
         let update_id = staged.checked.update_id.clone();
+        let updater_stderr_log = self.work_root.join(format!("updater-{update_id}.log"));
         self.emit(
             "handing_off",
             updater_exe.display().to_string(),
@@ -404,13 +407,16 @@ impl UpdateManager {
                 working_dir: None,
                 environment: Vec::new(),
                 inherit_stdio: false,
+                stderr_log: Some(updater_stderr_log.clone()),
             },
         );
         match result {
-            Ok(updater_pid) => Ok(HandoffReceipt {
+            Ok(child) => Ok(HandoffReceipt {
                 journal_path,
-                updater_pid,
+                updater_pid: child.id(),
                 update_id,
+                updater_stderr_log,
+                updater: child,
             }),
             Err(error) => {
                 self.emit("failed", error.to_string(), Some(update_id), None);

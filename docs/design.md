@@ -173,6 +173,7 @@ tree 模式对 payload 目录做确定性哈希：
 - **事务 journal**：`<install_root>.parent/.relayup-rs-<product>-<update_id>-<health_nonce>/journal/journal.json`，更新器写。
 - 两者互为镜像，每次状态变更 `revision += 1`；打开事务时采用 `revision` 较新的实体。
 - 事务目录带 `health_nonce`：`update_id` 只由清单与签名决定，同一份 feed 每次运行都会得到相同 id；若目录只按 id 命名，第二次运行会读到上一次已 `committed` 的镜像，`Transaction::open` 直接采纳终态并跳过写入，交接 journal 永远停在 `prepared`。nonce 每次 handoff 重新生成，同一 journal 恢复时仍命中同一目录，因此既保留崩溃恢复语义，又不会跨运行复用。
+- 更新器仍然是独立会话、`stdin/stdout` 为 null，但 **stderr 重定向到 `<work_root>/updater-<update_id>.log`**。父进程保留 `Child` 句柄轮询 `try_wait()`；子进程异常退出或 `--wait` 超时时，把退出码与日志尾部（最多 4096 字节）写入 journal 的 `updater_failure` 字段，并拼进 `--wait` 的超时错误。该字段只是诊断信息，不参与状态机，终态 journal 不会被覆盖。
 
 `update_id`（与 relayup 同构）：
 
@@ -354,12 +355,13 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、11 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑）、3 个 FFI 测试，全部通过。
+- `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断）、3 个 FFI 测试，全部通过。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、11 个 CLI e2e、3 个 FFI 测试，共 57 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、12 个 CLI e2e、3 个 FFI 测试，共 58 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
 - apply/回滚链（真机）：health IPC 改为 named pipe 后，commit、健康失败回滚、健康超时回滚、两处崩溃恢复、archive、纯 delta、boot 恢复、事件顺序等 e2e 在 Windows 全部通过。

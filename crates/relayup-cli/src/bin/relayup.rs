@@ -355,8 +355,12 @@ fn update(
         };
         relayup_core::helper::request(socket, &request)?;
         if wait {
-            let journal =
-                wait_for_terminal_journal(&journal_path, Duration::from_millis(wait_timeout_ms))?;
+            let journal = wait_for_terminal_journal(
+                &journal_path,
+                Duration::from_millis(wait_timeout_ms),
+                None,
+                None,
+            )?;
             println!("{}", serde_json::to_string_pretty(&journal)?);
         } else {
             println!(
@@ -384,12 +388,14 @@ fn update(
             format!("updater {} does not exist", updater.display()),
         ));
     }
-    let receipt = manager.handoff(&staged, &updater, &apply_policy)?;
+    let mut receipt = manager.handoff(&staged, &updater, &apply_policy)?;
 
     if wait {
         let journal = wait_for_terminal_journal(
             &receipt.journal_path,
             Duration::from_millis(wait_timeout_ms),
+            Some(&mut receipt.updater),
+            Some(&receipt.updater_stderr_log),
         )?;
         println!("{}", serde_json::to_string_pretty(&journal)?);
     } else {
@@ -401,6 +407,7 @@ fn update(
                 "update_id": receipt.update_id,
                 "journal": receipt.journal_path,
                 "updater_pid": receipt.updater_pid,
+                "updater_log": receipt.updater_stderr_log,
             })
         );
     }

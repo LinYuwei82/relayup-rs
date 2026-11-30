@@ -233,17 +233,7 @@ impl Fixture {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn update_in(
-        &self,
-        work: &Path,
-        old_version: &str,
-        old_build: u64,
-        mode: &str,
-        sleep_ms: u64,
-        wait: bool,
-        failpoint: Option<&str>,
-    ) -> Output {
+    fn update_command(&self, work: &Path, old_version: &str, old_build: u64) -> Command {
         let mut command = Command::new(relayup());
         command
             .arg("update")
@@ -258,6 +248,21 @@ impl Fixture {
             .args(["--updater", updater().to_str().unwrap()])
             .args(["--health-timeout-ms", "3000"])
             .args(["--health-grace-ms", "5000"]);
+        command
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_in(
+        &self,
+        work: &Path,
+        old_version: &str,
+        old_build: u64,
+        mode: &str,
+        sleep_ms: u64,
+        wait: bool,
+        failpoint: Option<&str>,
+    ) -> Output {
+        let mut command = self.update_command(work, old_version, old_build);
         push_relaunch_args(&mut command, mode, sleep_ms, &self.marker);
         if wait {
             // Generous so a loaded CI box (parallel tests, Windows process
@@ -267,6 +272,28 @@ impl Fixture {
         if let Some(failpoint) = failpoint {
             command.env("RELAYUP_FAILPOINT", failpoint);
         }
+        command.output().unwrap()
+    }
+
+    /// Runs an update whose detached updater is replaced by `exe`, so tests can
+    /// make the updater die at startup and inspect the recorded diagnostics.
+    fn update_with_updater(&self, exe: &Path, old_version: &str, old_build: u64) -> Output {
+        let mut command = Command::new(relayup());
+        command
+            .arg("update")
+            .args(["--product", "demo"])
+            .args(["--work-root", self.work.to_str().unwrap()])
+            .args(["--public-key", &self.spec])
+            .args(["--feed", self.feed.to_str().unwrap()])
+            .args(["--current-version", old_version])
+            .args(["--current-build", &old_build.to_string()])
+            .args(["--install-root", self.install.to_str().unwrap()])
+            .args(["--relaunch-exe", "demo-app"])
+            .args(["--updater", exe.to_str().unwrap()])
+            .args(["--health-timeout-ms", "3000"])
+            .args(["--health-grace-ms", "5000"])
+            .args(["--wait", "--wait-timeout-ms", "60000"]);
+        push_relaunch_args(&mut command, "ready", 0, &self.marker);
         command.output().unwrap()
     }
 
@@ -774,6 +801,42 @@ fn update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror() {
     assert_eq!(journal.state, JournalState::Committed);
     assert!(journal.revision > 0, "the new handoff was never advanced");
     assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+/// The detached updater keeps its stdio detached, so its stderr is redirected
+/// to a log file. When it dies right after the handoff, the exit code and a
+/// bounded stderr tail must land in the journal and in the `--wait` error.
+#[test]
+fn failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    // The demo app rejects the updater's `apply ...` arguments with clap's
+    // exit code 2, which is exactly "the updater died at startup".
+    let output = fixture.update_with_updater(&demo_app(), "1.0.0", 1);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("did not reach a terminal state"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("updater exited with code"), "{stderr}");
+    assert!(stderr.contains("unexpected argument"), "{stderr}");
+
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Prepared);
+    let failure = journal
+        .updater_failure
+        .expect("journal records the failed handoff");
+    assert_eq!(failure.exit_code, Some(2));
+    assert!(
+        failure.stderr_tail.contains("unexpected argument"),
+        "{}",
+        failure.stderr_tail
+    );
+    assert!(Path::new(&failure.log_path).exists());
+    assert_eq!(fixture.installed_version(), "1.0.0");
 }
 
 #[test]

@@ -8,10 +8,18 @@ pub struct SpawnOptions {
     pub working_dir: Option<std::path::PathBuf>,
     pub environment: Vec<(String, String)>,
     pub inherit_stdio: bool,
+    /// When stdin/stdout are not inherited, the child's stderr is redirected to
+    /// this file so a detached failure leaves a trace the parent can report.
+    pub stderr_log: Option<std::path::PathBuf>,
 }
 
-/// Starts a process that survives the parent. Returns its PID.
-pub fn spawn_detached(exe: &Path, args: &[String], options: &SpawnOptions) -> Result<u32> {
+/// Starts a process that survives the parent. Returns the child handle so a
+/// waiting parent can poll `try_wait()` for its exit status.
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[String],
+    options: &SpawnOptions,
+) -> Result<std::process::Child> {
     let mut command = Command::new(exe);
     command.args(args);
     if let Some(working_dir) = &options.working_dir {
@@ -26,10 +34,20 @@ pub fn spawn_detached(exe: &Path, args: &[String], options: &SpawnOptions) -> Re
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     } else {
+        let stderr = match &options.stderr_log {
+            Some(path) => Stdio::from(std::fs::File::create(path).map_err(|error| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "process",
+                    format!("failed to create {}: {error}", path.display()),
+                )
+            })?),
+            None => Stdio::null(),
+        };
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
     }
 
     #[cfg(unix)]
@@ -57,7 +75,7 @@ pub fn spawn_detached(exe: &Path, args: &[String], options: &SpawnOptions) -> Re
             format!("failed to start {}: {error}", exe.display()),
         )
     })?;
-    Ok(child.id())
+    Ok(child)
 }
 
 #[cfg(unix)]

@@ -165,7 +165,12 @@ pub fn manifest_json(manifest: &Manifest, update_id: &str, key_id: &str) -> serd
     })
 }
 
-pub fn wait_for_terminal_journal(path: &Path, timeout: Duration) -> Result<Journal> {
+pub fn wait_for_terminal_journal(
+    path: &Path,
+    timeout: Duration,
+    mut updater: Option<&mut std::process::Child>,
+    stderr_log: Option<&Path>,
+) -> Result<Journal> {
     let deadline = Instant::now() + timeout;
     let mut last_state = JournalState::Prepared;
     loop {
@@ -179,16 +184,69 @@ pub fn wait_for_terminal_journal(path: &Path, timeout: Duration) -> Result<Journ
             Err(error) if error.code == ErrorCode::NotFound => {}
             Err(error) => return Err(error),
         }
+        if let Some(child) = updater.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Give the updater's last journal write a moment to land
+                    // before declaring the handoff dead.
+                    std::thread::sleep(Duration::from_millis(200));
+                    if let Ok(journal) = journal::read(path) {
+                        if journal.state.is_terminal() {
+                            return Ok(journal);
+                        }
+                        last_state = journal.state;
+                    }
+                    return Err(failed_handoff(path, stderr_log, last_state, status.code()));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(Error::new(
+                        ErrorCode::Internal,
+                        "wait",
+                        format!("cannot query updater status: {error}"),
+                    ))
+                }
+            }
+        }
         if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                "wait",
-                format!(
-                    "journal did not reach a terminal state (last: {})",
-                    last_state.as_str()
-                ),
-            ));
+            let code = updater
+                .as_mut()
+                .and_then(|child| child.try_wait().ok().flatten())
+                .and_then(|status| status.code());
+            return Err(failed_handoff(path, stderr_log, last_state, code));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Records the bounded stderr tail and exit code in the journal, then builds
+/// the `--wait` error. Both carry the same information so a timeout is never
+/// just "nothing happened".
+fn failed_handoff(
+    path: &Path,
+    stderr_log: Option<&Path>,
+    last_state: JournalState,
+    exit_code: Option<i32>,
+) -> Error {
+    let failure = journal::UpdaterFailure {
+        exit_code,
+        stderr_tail: stderr_log
+            .map(|log| journal::read_tail(log, journal::STDERR_TAIL_BYTES))
+            .unwrap_or_default(),
+        log_path: stderr_log
+            .map(|log| log.display().to_string())
+            .unwrap_or_default(),
+    };
+    if let Err(error) = journal::record_updater_failure(path, &failure) {
+        eprintln!("relayup: failed to record updater failure: {error}");
+    }
+    Error::new(
+        ErrorCode::Timeout,
+        "wait",
+        format!(
+            "journal did not reach a terminal state (last: {}); {}",
+            last_state.as_str(),
+            failure.summary()
+        ),
+    )
 }

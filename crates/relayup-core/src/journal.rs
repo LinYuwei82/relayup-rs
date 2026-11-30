@@ -71,6 +71,73 @@ pub struct Journal {
     pub health_passed: bool,
     #[serde(default)]
     pub recovery_count: u32,
+    /// Filled in by the host when the detached updater dies or the wait times
+    /// out; the updater itself never writes this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_failure: Option<UpdaterFailure>,
+}
+
+/// Bounded diagnostic of a failed handoff. Never carries the full log so the
+/// journal stays small.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdaterFailure {
+    pub exit_code: Option<i32>,
+    pub stderr_tail: String,
+    pub log_path: String,
+}
+
+pub const STDERR_TAIL_BYTES: u64 = 4096;
+
+impl UpdaterFailure {
+    pub fn summary(&self) -> String {
+        let code = match self.exit_code {
+            Some(code) => format!("updater exited with code {code}"),
+            None => "updater still running or exit code unavailable".to_string(),
+        };
+        if self.stderr_tail.is_empty() {
+            format!("{code}; log: {}", self.log_path)
+        } else {
+            format!(
+                "{code}; log: {}; stderr: {}",
+                self.log_path, self.stderr_tail
+            )
+        }
+    }
+}
+
+/// Last `max_bytes` of a file, dropping a partial first line when truncated.
+pub fn read_tail(path: &Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let truncated = metadata.len() > max_bytes;
+    if truncated && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+        return String::new();
+    }
+    let mut buffer = Vec::new();
+    if file.read_to_end(&mut buffer).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buffer).trim_end().to_string();
+    match truncated.then(|| text.split_once('\n')).flatten() {
+        Some((_, rest)) => rest.to_string(),
+        None => text,
+    }
+}
+
+/// Best-effort recording of a failed handoff. Leaves the journal untouched
+/// once it reached a terminal state.
+pub fn record_updater_failure(path: &Path, failure: &UpdaterFailure) -> Result<()> {
+    let mut journal = read(path)?;
+    if journal.state.is_terminal() {
+        return Ok(());
+    }
+    journal.updater_failure = Some(failure.clone());
+    write(&journal, path)
 }
 
 impl Journal {
@@ -112,6 +179,7 @@ impl Journal {
             child_start_id: String::new(),
             health_passed: false,
             recovery_count: 0,
+            updater_failure: None,
         }
     }
 
