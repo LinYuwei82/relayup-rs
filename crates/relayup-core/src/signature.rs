@@ -2,7 +2,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::hash::sha256_bytes;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::RngCore;
 
 pub struct KeyPair {
     signing: SigningKey,
@@ -10,8 +10,10 @@ pub struct KeyPair {
 
 impl KeyPair {
     pub fn generate() -> Self {
+        let mut seed = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
         Self {
-            signing: SigningKey::generate(&mut OsRng),
+            signing: SigningKey::from_bytes(&seed),
         }
     }
 
