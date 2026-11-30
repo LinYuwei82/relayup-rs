@@ -1,0 +1,176 @@
+# relayup-rs
+
+纯 Rust 的跨平台事务型更新框架：**检查 → 校验 → 暂存 → 同卷换入 → 健康握手 → 提交或自动回滚**，全过程有持久化 journal，可在进程被杀、断电或健康检查失败后恢复。
+
+## 它是什么
+
+- 一个 **Rust 库 + CLI**（`relayup-core` / `relayup-cli`），不是现成的安装器 UI。
+- 更新过程与主程序**进程隔离**：`relayup update` 只负责检查、暂存和写 handoff journal，真正的换入由独立的 `relayup-updater` 进程完成。
+- 安装实体只有两种粒度：整棵目录树（`install_mode: "tree"`）或单个可执行文件（`install_mode: "file"`）。
+- 信任锚是**清单的 Ed25519 签名 + 产物 SHA-256**；平台签名（macOS codesign、Windows Authenticode）只是附加信号，缺失时降级为 `verified:false`，不会单独放行更新。
+
+它**不是**：通用包管理器、增量 CDN 分发系统、安装器 UI 框架，也不替代操作系统的代码签名与公证流程。
+
+## 与 relayup 的关系
+
+[relayup](https://github.com/LinYuwei82/relayup) 是同一套更新语义的 C++23 实现；relayup-rs 用 Rust 重写核心链路，目标是**语义对齐、可对照**：
+
+- 清单同为 schema 1（`product` / `version` / `build` / `channel` / `rollout` / `artifact` / `signature_url`）。
+- journal 状态机一致：`staged → swapped → health_pending → health_passed → committed`，失败进入 `rollback_pending → rolled_back`，`committed` / `rolled_back` 为终态。
+- 健康握手沿用同一套 env + 本地 IPC + nonce/update_id/build/pid 身份校验；helper protocol 也对齐到 2。
+- 清单极简 JSON 与 journal 字段可直接并排比较，便于两套实现互相验证。
+
+差异：relayup-rs 目前只覆盖核心更新链路，安装器 UI、稳定 bootstrapper、更新器自更新等仍在路线图上。
+
+## 快速上手（macOS / Linux）
+
+前提：Rust 1.85+，以及 `shasum`（macOS）或 `sha256sum`（Linux）。仓库的 `.cargo/config.toml` 把构建产物放在仓库外的 `../.relayup-rs-target`，下面的示例按这个路径取二进制。
+
+```bash
+# 0. 构建（在仓库根目录执行）
+cargo build --workspace
+
+CLI=../.relayup-rs-target/debug/relayup
+DEMO=../.relayup-rs-target/debug/relayup-demo-app
+
+ROOT=/tmp/relayup-demo
+rm -rf "$ROOT"
+mkdir -p "$ROOT/feed" "$ROOT/install" "$ROOT/work"
+
+# 1. 生成发布密钥（demo.secret 只留在发布端）
+"$CLI" keygen --out "$ROOT/keys/demo" --id demo-key
+PUB=$(cat "$ROOT/keys/demo.public")
+
+# 2. 模拟已安装的 1.0.0
+cp "$DEMO" "$ROOT/install/demo-app"
+
+# 3. 发布 2.0.0：单文件 payload
+cp "$DEMO" "$ROOT/feed/demo-app"
+SIZE=$(wc -c < "$ROOT/feed/demo-app" | tr -d ' ')
+HASH=$(shasum -a 256 "$ROOT/feed/demo-app" | cut -d' ' -f1)   # Linux: sha256sum "$ROOT/feed/demo-app" | cut -d' ' -f1
+
+cat > "$ROOT/feed/manifest.json" <<JSON
+{
+  "schema": 1,
+  "product": "demo",
+  "version": "2.0.0",
+  "build": 2,
+  "channel": "stable",
+  "rollout": 100,
+  "key_id": "demo-key",
+  "signature_url": "manifest.sig",
+  "artifact": {
+    "url": "demo-app",
+    "size": $SIZE,
+    "sha256": "$HASH",
+    "install_mode": "file"
+  }
+}
+JSON
+
+"$CLI" sign --key "$ROOT/keys/demo.secret" \
+  --input "$ROOT/feed/manifest.json" --output "$ROOT/feed/manifest.sig"
+
+# 4. 检查更新
+"$CLI" check --product demo --work-root "$ROOT/work" \
+  --public-key "demo-key=$PUB" --feed "$ROOT/feed" \
+  --current-version 1.0.0 --current-build 1
+
+# 5. 应用更新（--wait 等更新器结束）
+"$CLI" update --product demo --install-root "$ROOT/install" --work-root "$ROOT/work" \
+  --relaunch-exe demo-app --public-key "demo-key=$PUB" --feed "$ROOT/feed" \
+  --current-version 1.0.0 --current-build 1 \
+  --relaunch-arg --version --relaunch-arg 2.0.0 \
+  --relaunch-arg --build --relaunch-arg 2 \
+  --wait --wait-timeout-ms 20000
+
+# 6. 查看结果：state 应为 committed
+"$CLI" status --journal "$ROOT"/work/journal-*.json
+```
+
+`update` 的 stdout 是一个包含 `update_id`、`journal` 路径和最终 journal 的 JSON；`status` 也能随时把 journal 打印出来。
+
+### 回滚演示
+
+把新版本换上去后，新程序要主动报健康（`ready`）。若它报 `failure` 或超时，更新器会**自动回滚**，无需人工命令。用一个全新的 `ROOT`（不要复用已经提交过的工作目录）重复上面的步骤 1–5，只把第 5 步的 relaunch 参数改成失败模式：
+
+```bash
+# 与上面相同，只增加这一组参数：
+--relaunch-arg --health-mode --relaunch-arg failure
+
+# 更新结束后查看 journal
+"$CLI" status --journal "$ROOT"/work/journal-*.json
+# state: rolled_back, health_passed: false
+```
+
+如果想先只观察检查结果、不真正换入，可以只跑第 4 步的 `check`；`check` 不会修改安装目录。
+
+### 中断后恢复
+
+更新器或更新进程被杀后，从 journal 继续（会重新走换入、健康握手与回滚决策）：
+
+```bash
+"$CLI" recover --journal "$ROOT"/work/journal-*.json --product demo \
+  --install-root "$ROOT/install" --work-root "$ROOT/work" \
+  --relaunch-exe demo-app --public-key "demo-key=$PUB" \
+  --relaunch-arg --version --relaunch-arg 2.0.0 \
+  --relaunch-arg --build --relaunch-arg 2
+```
+
+### 关于目录树模式
+
+`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。本期 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
+
+### Windows 快速上手
+
+把上面的 `demo-app` 换成 `demo-app.exe`，并把构建目录改成 `..\.relayup-rs-target\debug\`：
+
+```powershell
+cargo build --workspace
+$CLI = "..\.relayup-rs-target\debug\relayup.exe"
+$DEMO = "..\.relayup-rs-target\debug\relayup-demo-app.exe"
+# manifest 里 artifact.url 用 "demo-app.exe"，install_mode 仍为 "file"
+# update 时 --relaunch-exe demo-app.exe
+# 哈希用 (Get-FileHash -Algorithm SHA256 $DEMO).Hash.ToLower()
+```
+
+helper 提交通道在 Windows 上走 named pipe；`HelperConfig` 需要 `allowed_account`，且 `relayup-helper serve` 必须由管理员服务或“最高权限”计划任务启动（普通令牌会被拒绝）。
+
+## 支持的平台与验证状态
+
+| 平台 | 构建 / 测试 | 说明 |
+| --- | --- | --- |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 全绿；`codesign` + `spctl` 平台签名校验可用 |
+| Windows 11（x86_64 MSVC，build 26300） | ✅ 已验证（真机） | 38 core + 5 HTTP + 10 CLI e2e + 3 FFI 全绿；named pipe helper、Authenticode、health IPC 均实测 |
+| Linux | ⚠️ 未实测 | 代码路径（Unix socket、`SO_PEERCRED`、`rename` 事务）已实现，但未在 Linux 上运行过测试 |
+
+**明确未验证 / 未实现的部分：**
+
+- 公网 HTTPS / 多 CDN 链路：`HttpProvider` 只有本地 HTTP 集成测试，未在真实公网 CDN 上验证。
+- Windows：非提权 helper 被拒绝的负路径、真实 CA 代码签名证书、服务/UAC 安装流程未测试。
+- 真实 root/管理员提权下的安装（e2e 用临时目录 + 普通用户/已提权会话）。
+- macOS 公证（notarization）没有纳入 CI。
+- `archive: true` 只支持 tar / tar.gz；zip 返回 `Unsupported`。
+- 树级二进制增量未实现（单文件 delta 可用，树更新回退全量）。
+- 更新器自更新未实现。
+
+## 里程碑
+
+- **M0**：workspace、本地 file feed、Ed25519 清单签名、tree/file 全量事务、健康握手、回滚、崩溃恢复、CLI、macOS e2e。
+- **M1**：HTTP provider（HTTPS、镜像回退、Range 续传、重试、大小上限）、定时检查（interval + jitter）。
+- **M2**：受控 tar/tar.gz 解包（`expanded_size`、拒绝链接/越界）、RLDP2 单文件 delta；zip 与树级增量未做。
+- **M3**：Unix socket 与 Windows named pipe 两种特权 helper、`relayup-boot` 监督与 `--recover-pending`、macOS codesign/spctl、Windows Authenticode。
+- **M4**：`UpdateEvent`（console/jsonl）、`mandatory`/channel/rollout 输出、最小 C ABI（`include/relayup.h`，仅 check）。
+
+## 仓库结构
+
+```text
+crates/relayup-core/  清单、签名、provider、journal、事务、健康、helper、platform、events
+crates/relayup-cli/   relayup / relayup-updater / relayup-helper / relayup-boot / relayup-demo-app
+crates/relayup-ffi/   C ABI（cdylib + staticlib）与 include/relayup.h
+docs/design.md        设计、状态机、安全边界与验证基线
+```
+
+## 许可证
+
+本项目使用 [GNU Affero General Public License v3.0](LICENSE)，SPDX 标识为 **AGPL-3.0-only**，与 relayup 保持一致。
