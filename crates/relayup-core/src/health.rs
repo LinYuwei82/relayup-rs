@@ -297,7 +297,6 @@ mod platform {
 #[cfg(windows)]
 mod winpipe {
     use super::*;
-    use std::ffi::c_void;
     use std::time::Instant;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
