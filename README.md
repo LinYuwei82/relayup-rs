@@ -173,4 +173,9 @@ docs/design.md        设计、状态机、安全边界与验证基线
 
 ## 许可证
 
-本项目使用 [GNU Affero General Public License v3.0](LICENSE)，SPDX 标识为 **AGPL-3.0-only**，与 relayup 保持一致。
+本项目采用 **MIT OR Apache-2.0** 双许可，SPDX 标识为 `MIT OR Apache-2.0`：
+
+- [LICENSE-MIT](LICENSE-MIT)
+- [LICENSE-APACHE](LICENSE-APACHE)
+
+你可以按任一许可证的条款使用本项目。
