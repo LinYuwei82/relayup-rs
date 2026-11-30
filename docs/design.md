@@ -58,7 +58,7 @@
 | `transaction` / `applier` | `relayup-core::transaction` + `policy` | **要** | 物化到安装卷、同卷换入、回滚、崩溃恢复。`ApplyPolicy` 是唯一可信安装策略。 |
 | `health` | `relayup-core::health` | **要（Unix 优先）** | ready/failure 认证 IPC；macOS/Linux 用 Unix domain socket；Windows named pipe 留到 Windows 里程碑。 |
 | `provider` | `relayup-core::provider` | **要（File）** | `UpdateProvider` trait；本期 `FileProvider`；`HttpProvider` 只占位返回 `Unsupported`。 |
-| `helper_protocol` | 设计保留，暂不实现 | **不要（本期）** | 特权 helper 需要 OS 服务、签名校验和提权交互；本地 feed 闭环不需要。进程模型见第 6 节，接口将来与 relayup helper protocol 2 对齐。 |
+| `helper_protocol` | `relayup-core::helper` | **要** | helper protocol 2 已实现：Unix socket（`SO_PEERCRED`/`LOCAL_PEERCRED`）与 Windows named pipe（impersonation + SID 比对）。Windows 需由服务/计划任务以管理员身份启动，helper 自身也会拒绝非提权令牌。 |
 | `delta` / `binary_delta` | 仅清单字段占位 | **不要（本期）** | 先稳定全量更新与回滚；清单保留 `artifact.deltas` 字段，解析后回退全量 `artifact.url`。 |
 | `archive` | 不实现 | **不要（本期）** | 本期 payload 是目录或单文件；`archive=true` 明确返回 `Unsupported`，避免半成品解包。 |
 | installer UI / `webview_ui` | 不实现 | **不要（本期）** | UI 属于宿主关注点；框架只暴露状态与事件。 |
@@ -68,7 +68,7 @@
 | `lock` | `relayup-core::lock` | **要（最小）** | `fs2` 排他锁，保证同一 work root 只有一个 updater。 |
 | `process` | `relayup-core::process` | **要（最小）** | 脱离父进程启动、PID 存活检查；start-id 在生产实现中用于防 PID 复用。 |
 | `platform_info` | 最小实现 | **部分** | 只做版本比较与架构过滤；最低系统版本本期不强制。 |
-| `platform_signature` | 不实现 | **不要（本期）** | macOS codesign/公证、Windows Authenticode 留到发布里程碑；本期信任锚是清单 Ed25519 + 产物 SHA-256。 |
+| `platform_signature` | `relayup-core::platform` | **部分** | macOS：`codesign --verify --deep --strict` + `spctl`。Windows：`WinVerifyTrust` Authenticode（离线链校验，未签名/不受信返回 `verified:false` 而不是硬失败）。仍只是附加信任信号，信任锚是清单 Ed25519 + 产物 SHA-256。 |
 | `sha256` / `mini_json` | `hash` / `serde_json` | **要** | 目录树哈希、文件哈希、SHA-256 hex；JSON 用 serde，不做自定义极简 JSON。 |
 | C ABI / Rust bindings | 不实现 C ABI | **不要** | 本项目本身是 Rust 库与 CLI；将来如需 FFI 再包一层。 |
 
@@ -342,10 +342,11 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 - **M0（已完成）**：workspace、本地 file feed、Ed25519、全量 tree/file 事务、健康握手、回滚、崩溃恢复、CLI、文档、macOS e2e。
 - **M1（已完成）**：`HttpProvider`（HTTPS、镜像回退、Range 续传、超时与 5xx/传输错误重试、大小上限）、`AutoCheckScheduler`（interval + jitter + check-on-start）、CLI feed URL 与 `--repeat-seconds`。
 - **M2（已完成，zip 降级）**：`archive`（tar/tar.gz 受控解包，拒绝链接/越界路径，`expanded_size` 与文件数上限）；`delta` 为自研有界 RLDP2 二进制补丁（base/target 哈希、输出上限），用于**单文件安装模式**，树级增量暂不实现并回退全量；zip 解包未做，返回 `Unsupported`。
-- **M3（Unix 已完成，Windows/自更新未做）**：
-  - `relayup-helper`：helper protocol 2，受保护 `HelperConfig`（拒绝 group/other 可写），Unix socket + `SO_PEERCRED`（Linux）/ `LOCAL_PEERCRED`（macOS）客户端校验，payload 复制后复核哈希再执行事务；`relayup update --helper-socket` 走该通道。Windows named pipe/UAC 仍未实现，返回 `Unsupported`。
+- **M3（Unix 与 Windows 已实现，自更新未做）**：
+  - `relayup-helper`：helper protocol 2，受保护 `HelperConfig`（Unix 拒绝 group/other 可写），Unix socket + `SO_PEERCRED`（Linux）/ `LOCAL_PEERCRED`（macOS）客户端校验，Windows named pipe + `ImpersonateNamedPipeClient` 后比对 token SID（`allowed_account` 必填，SDDL 仅放行 SYSTEM/Administrators/该账号），payload 复制后复核哈希再执行事务；`relayup update --helper-socket` 在两端走同一通道。Windows 端 helper 由外部服务/计划任务提权启动，非提权令牌会直接拒绝服务。
   - `relayup-boot`：监督应用、早期退出后恢复 journal、`--recover-pending` 扫描最新未完成 handoff。
-  - `platform`：macOS `codesign --verify --deep --strict` + `spctl -a -t exec`，其他平台 `Unsupported`。
+  - `platform`：macOS `codesign --verify --deep --strict` + `spctl -a -t exec`；Windows `WinVerifyTrust` Authenticode（缓存/离线链校验，未签名、不受信根、摘要不符均返回 `verified:false` 与原因）。
+  - Windows health IPC：`HealthServer` 改为 named pipe（accept 线程 + 通道），应用侧 `report_ready/report_failure` 走同一管道；Windows 上 apply/回滚链路因此可用。
   - 更新器自更新未实现（设计保留，不在本里程碑冒充完成）。
 - **M4（已完成，C ABI 最小集）**：`events`（`UpdateEvent`、`console`/`jsonl` sink，`relayup check/update --events ... --events-file ...`）；清单新增 `mandatory`，check 输出带 `channel/rollout/mandatory`；`relayup-ffi` 提供 `relayup_rs_check_file_feed` / `relayup_rs_version` / `relayup_rs_free_string` 与 `include/relayup.h`，仅覆盖 check，apply 仍由 `relayup-updater` 进程完成。
 
@@ -353,4 +354,17 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
 - `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、10 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序）、3 个 FFI 测试，全部通过。
-- 未实测：Windows 事务/named pipe、Linux 运行、真实 root 提权、macOS 公证、zip、更新器自更新。
+
+### 8.2 Windows 真机验证基线
+
+- 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
+- `cargo test --workspace`：**38 个 core 单元测试、5 个 HTTP 集成测试、10 个 CLI e2e、3 个 FFI 测试，共 56 个全部通过**。Windows 相比 macOS 多出两个 core 单元测试（SID 解析、named pipe 拒绝不支持协议）。
+- helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
+- apply/回滚链（真机）：health IPC 改为 named pipe 后，commit、健康失败回滚、健康超时回滚、两处崩溃恢复、archive、纯 delta、boot 恢复、事件顺序等 e2e 在 Windows 全部通过。
+- Authenticode（真机，`relayup platform-verify`）：
+  - 未签名 exe → `verified:false`，`authenticode: unsigned (0x800B0100)`；
+  - 自签名但根未受信 → `verified:false`，`authenticode: untrusted root (0x800B0109)`；
+  - 自签名根导入 LocalMachine Root 后 → `verified:true`，`authenticode: ok`（与 `Get-AuthenticodeSignature` 的 Valid 一致）；
+  - 签名后追加字节 → `verified:false`（WinVerifyTrust 报 `TRUST_E_NOSIGNATURE`，而不是 bad digest）。
+  - 测试用自签名证书与临时产物在验证后已删除，未留在机器上。
+- 仍未实测：非提权 helper 被拒绝的负路径、真实 CA 代码签名证书、Windows 服务/UAC 安装流程、Linux 运行、真实 root 提权、macOS 公证、zip、更新器自更新。

@@ -522,7 +522,6 @@ fn file_delta_update_commits_without_a_full_payload() {
     assert_eq!(fs::read(fixture.install.join("demo-app")).unwrap(), target);
 }
 
-#[cfg(unix)]
 fn helper_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_relayup-helper"))
 }
@@ -603,6 +602,83 @@ fn privileged_helper_applies_the_handoff() {
         .args(["--health-timeout-ms", "3000"])
         .args(["--health-grace-ms", "5000"])
         .args(["--wait", "--wait-timeout-ms", "20000"]);
+    let output = command.output().unwrap();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+#[cfg(windows)]
+#[test]
+fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let pipe = format!(r"\\.\pipe\relayup-e2e-{}-{unique}", std::process::id());
+    let config_path = fixture.root.join("helper.json");
+    let relaunch_args = vec![
+        "--version".to_string(),
+        "9.9.9".to_string(),
+        "--build".to_string(),
+        "99".to_string(),
+        "--health-mode".to_string(),
+        "ready".to_string(),
+        "--sleep-ms".to_string(),
+        "0".to_string(),
+        "--marker".to_string(),
+        fixture.marker.to_string_lossy().into_owned(),
+    ];
+    let config = json!({
+        "schema": 1,
+        "socket_path": pipe,
+        "allowed_uid": 0,
+        "allowed_account": std::env::var("USERNAME").unwrap_or_default(),
+        "product": "demo",
+        "install_root": fixture.install,
+        "work_root": fixture.work,
+        "relaunch_exe": "demo-app",
+        "relaunch_args": relaunch_args,
+        "manifest_public_keys": [fixture.spec],
+        "health_timeout_ms": 3000,
+        "health_grace_ms": 5000,
+    });
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+    let mut helper = Command::new(helper_bin())
+        .args(["serve", "--config", config_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The helper creates its first pipe instance during startup; give it a
+    // moment instead of polling the pipe, which would consume the connection.
+    std::thread::sleep(Duration::from_millis(1000));
+
+    let mut command = Command::new(relayup());
+    command.arg("update");
+    policy_args(&mut command, &fixture);
+    command
+        .args(["--feed", fixture.feed.to_str().unwrap()])
+        .args(["--current-version", "1.0.0", "--current-build", "1"])
+        .args(["--helper-socket", pipe.as_str()])
+        .args(["--health-timeout-ms", "3000"])
+        .args(["--health-grace-ms", "5000"])
+        .args(["--wait", "--wait-timeout-ms", "20000"]);
+
     let output = command.output().unwrap();
     let _ = helper.kill();
     let _ = helper.wait();

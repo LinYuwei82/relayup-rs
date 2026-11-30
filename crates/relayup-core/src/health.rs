@@ -48,6 +48,73 @@ struct HealthAck {
     message: String,
 }
 
+/// Validates one incoming report against the supervised update.
+fn parse_report(line: &str, expected: &ExpectedHealth) -> Result<HealthReport> {
+    if line.len() > 4096 {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            "health report is too large",
+        ));
+    }
+    let request: HealthRequest = serde_json::from_str(line.trim()).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            format!("invalid health report: {error}"),
+        )
+    })?;
+    if request.protocol != HEALTH_PROTOCOL
+        || request.update_id != expected.update_id
+        || request.nonce != expected.nonce
+        || request.build != expected.build
+        || request.pid != expected.pid
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            "health report identity does not match the supervised update",
+        ));
+    }
+    let status = match request.status.as_str() {
+        "ready" => HealthStatus::Ready,
+        "failure" => HealthStatus::Failure,
+        other => {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "health",
+                format!("unknown health status: {other}"),
+            ))
+        }
+    };
+    Ok(HealthReport {
+        status,
+        reason: request.reason,
+    })
+}
+
+fn parse_ack(line: &str) -> Result<()> {
+    let ack: HealthAck = serde_json::from_str(line.trim()).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            format!("invalid health ack: {error}"),
+        )
+    })?;
+    if ack.protocol != HEALTH_PROTOCOL || !ack.ok {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            if ack.message.is_empty() {
+                "health supervisor rejected the report".to_string()
+            } else {
+                format!("health supervisor rejected the report: {}", ack.message)
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub fn handoff_active() -> bool {
     std::env::var(ENV_ENDPOINT)
         .map(|value| !value.trim().is_empty())
@@ -119,33 +186,20 @@ fn report(status: HealthStatus, build: u64, reason: &str) -> Result<bool> {
         stream.flush()?;
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line)?;
-        let ack: HealthAck = serde_json::from_str(line.trim()).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "health",
-                format!("invalid health ack: {error}"),
-            )
-        })?;
-        if ack.protocol != HEALTH_PROTOCOL || !ack.ok {
-            return Err(Error::new(
-                ErrorCode::InvalidState,
-                "health",
-                if ack.message.is_empty() {
-                    "health supervisor rejected the report".to_string()
-                } else {
-                    format!("health supervisor rejected the report: {}", ack.message)
-                },
-            ));
-        }
+        parse_ack(&line)?;
         Ok(true)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_report(&payload, &endpoint)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (payload, endpoint);
         Err(Error::new(
             ErrorCode::Unsupported,
             "health",
-            "health IPC is only implemented on Unix in the skeleton",
+            "health IPC is not implemented on this platform",
         ))
     }
 }
@@ -199,48 +253,8 @@ mod platform {
                 let mut reader = BufReader::new(stream.try_clone()?);
                 reader.read_line(&mut line)?;
             }
-            if line.len() > 4096 {
-                return Err(Error::new(
-                    ErrorCode::InvalidState,
-                    "health",
-                    "health report is too large",
-                ));
-            }
-            let request: HealthRequest = serde_json::from_str(line.trim()).map_err(|error| {
-                Error::new(
-                    ErrorCode::InvalidState,
-                    "health",
-                    format!("invalid health report: {error}"),
-                )
-            })?;
-            if request.protocol != HEALTH_PROTOCOL
-                || request.update_id != expected.update_id
-                || request.nonce != expected.nonce
-                || request.build != expected.build
-                || request.pid != expected.pid
-            {
-                return Err(Error::new(
-                    ErrorCode::InvalidState,
-                    "health",
-                    "health report identity does not match the supervised update",
-                ));
-            }
-            let status = match request.status.as_str() {
-                "ready" => HealthStatus::Ready,
-                "failure" => HealthStatus::Failure,
-                other => {
-                    return Err(Error::new(
-                        ErrorCode::InvalidState,
-                        "health",
-                        format!("unknown health status: {other}"),
-                    ))
-                }
-            };
             Ok(Some(PendingReport {
-                report: HealthReport {
-                    status,
-                    reason: request.reason,
-                },
+                report: parse_report(&line, expected)?,
                 stream,
             }))
         }
@@ -280,7 +294,333 @@ mod platform {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod winpipe {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, WaitNamedPipeW,
+        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    const PIPE_BUFFER: u32 = 8192;
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    pub(super) fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn create_instance(name: &str) -> Result<HANDLE> {
+        let wide = wide(name);
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                PIPE_BUFFER,
+                PIPE_BUFFER,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(last_error("CreateNamedPipeW"));
+        }
+        Ok(handle)
+    }
+
+    pub(super) fn accept(handle: HANDLE) -> bool {
+        (unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) }) != 0
+            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
+    }
+
+    pub(super) fn read_line(handle: HANDLE, timeout: Duration, limit: usize) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let mut buffer = Vec::new();
+        loop {
+            let mut available = 0u32;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("PeekNamedPipe"));
+            }
+            if available == 0 {
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        ErrorCode::Timeout,
+                        "health",
+                        "timed out waiting for named pipe data",
+                    ));
+                }
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            let wanted = available.min(4096) as usize;
+            let mut chunk = vec![0u8; wanted];
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    chunk.as_mut_ptr(),
+                    wanted as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("ReadFile"));
+            }
+            for byte in &chunk[..read as usize] {
+                if *byte == b'\n' {
+                    return Ok(String::from_utf8_lossy(&buffer).trim().to_string());
+                }
+                buffer.push(*byte);
+                if buffer.len() > limit {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "health",
+                        "health message is too large",
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn write_all(handle: HANDLE, bytes: &[u8]) -> Result<()> {
+        let mut written_total = 0usize;
+        while written_total < bytes.len() {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    bytes[written_total..].as_ptr(),
+                    (bytes.len() - written_total) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("WriteFile"));
+            }
+            if written == 0 {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "health",
+                    "named pipe write made no progress",
+                ));
+            }
+            written_total += written as usize;
+        }
+        Ok(())
+    }
+
+    /// Waits for the supervisor's pipe instance to appear. CreateFileW on a
+    /// named pipe fails while no instance exists, so this polls until the
+    /// probe deadline instead of reporting a spurious connection failure.
+    pub(super) fn connect(endpoint: &str) -> Result<HANDLE> {
+        let wide = wide(endpoint);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { WaitNamedPipeW(wide.as_ptr(), 200) } != 0 {
+                let handle = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle != INVALID_HANDLE_VALUE {
+                    return Ok(handle);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(last_error("WaitNamedPipeW"));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    pub(super) fn disconnect(handle: HANDLE) {
+        unsafe {
+            DisconnectNamedPipe(handle);
+        }
+    }
+
+    pub(super) fn close(handle: HANDLE) {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+
+    fn last_error(context: &str) -> Error {
+        let code = unsafe { GetLastError() };
+        Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            format!("{context} failed (win32 error {code})"),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn windows_report(payload: &[u8], endpoint: &str) -> Result<bool> {
+    let handle = winpipe::connect(endpoint)?;
+    let result = (|| {
+        winpipe::write_all(handle, payload)?;
+        winpipe::write_all(handle, b"\n")?;
+        let line = winpipe::read_line(handle, Duration::from_secs(5), 4096)?;
+        parse_ack(&line)?;
+        Ok(true)
+    })();
+    winpipe::close(handle);
+    result
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    struct Incoming {
+        handle: Pipe,
+        line: String,
+    }
+
+    /// Raw pipe handles are thread-affine to the OS, but a named-pipe handle
+    /// may be used from another thread. This wrapper carries the handle across
+    /// the accept thread boundary.
+    struct Pipe(HANDLE);
+
+    unsafe impl Send for Pipe {}
+
+    pub struct HealthServer {
+        endpoint: String,
+        rx: Receiver<Incoming>,
+    }
+
+    pub struct PendingReport {
+        pub report: HealthReport,
+        handle: Pipe,
+    }
+
+    impl HealthServer {
+        pub fn bind(update_id: &str) -> Result<Self> {
+            let endpoint = endpoint_name(update_id);
+            let first = Pipe(winpipe::create_instance(&endpoint)?);
+            let (tx, rx) = mpsc::channel();
+            let name = endpoint.clone();
+            std::thread::spawn(move || {
+                let mut current = first;
+                loop {
+                    if !winpipe::accept(current.0) {
+                        winpipe::close(current.0);
+                        break;
+                    }
+                    let line = winpipe::read_line(current.0, Duration::from_secs(3), 4096)
+                        .unwrap_or_default();
+                    if tx
+                        .send(Incoming {
+                            handle: current,
+                            line,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    current = match winpipe::create_instance(&name) {
+                        Ok(handle) => Pipe(handle),
+                        Err(_) => break,
+                    };
+                }
+            });
+            Ok(Self { endpoint, rx })
+        }
+
+        pub fn endpoint(&self) -> String {
+            self.endpoint.clone()
+        }
+
+        pub fn try_accept(&self, expected: &ExpectedHealth) -> Result<Option<PendingReport>> {
+            let incoming = match self.rx.try_recv() {
+                Ok(value) => value,
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(Error::new(
+                        ErrorCode::Internal,
+                        "health",
+                        "health listener stopped",
+                    ))
+                }
+            };
+            match parse_report(&incoming.line, expected) {
+                Ok(report) => Ok(Some(PendingReport {
+                    report,
+                    handle: incoming.handle,
+                })),
+                Err(error) => {
+                    winpipe::close(incoming.handle.0);
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    impl PendingReport {
+        pub fn ack(mut self, accepted: bool, message: &str) -> Result<()> {
+            let ack = HealthAck {
+                protocol: HEALTH_PROTOCOL,
+                ok: accepted,
+                message: message.to_string(),
+            };
+            let bytes = serde_json::to_vec(&ack)
+                .map_err(|error| Error::new(ErrorCode::Internal, "health", error.to_string()))?;
+            let result = winpipe::write_all(self.handle.0, &bytes)
+                .and_then(|_| winpipe::write_all(self.handle.0, b"\n"));
+            winpipe::disconnect(self.handle.0);
+            winpipe::close(self.handle.0);
+            self.handle = Pipe(std::ptr::null_mut());
+            result
+        }
+    }
+
+    impl Drop for PendingReport {
+        fn drop(&mut self) {
+            if !self.handle.0.is_null() {
+                winpipe::close(self.handle.0);
+            }
+        }
+    }
+
+    fn endpoint_name(update_id: &str) -> String {
+        let short: String = update_id.chars().take(16).collect();
+        format!(r"\\.\pipe\relayup-rs-{}-{}", std::process::id(), short)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;
 
@@ -295,7 +635,7 @@ mod platform {
             Err(Error::new(
                 ErrorCode::Unsupported,
                 "health",
-                "health IPC is only implemented on Unix in the skeleton",
+                "health IPC is not implemented on this platform",
             ))
         }
 
@@ -307,7 +647,7 @@ mod platform {
             Err(Error::new(
                 ErrorCode::Unsupported,
                 "health",
-                "health IPC is only implemented on Unix in the skeleton",
+                "health IPC is not implemented on this platform",
             ))
         }
     }
@@ -317,7 +657,7 @@ mod platform {
             Err(Error::new(
                 ErrorCode::Unsupported,
                 "health",
-                "health IPC is only implemented on Unix in the skeleton",
+                "health IPC is not implemented on this platform",
             ))
         }
     }

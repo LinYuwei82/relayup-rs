@@ -35,6 +35,17 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { config } => {
+            // The Windows helper must come from an elevated service or a
+            // "highest privileges" scheduled task; refusing to serve from a
+            // normal token keeps the named pipe out of an unelevated process.
+            #[cfg(windows)]
+            if !helper::is_elevated() {
+                return Err(relayup_core::error::Error::new(
+                    relayup_core::error::ErrorCode::PermissionDenied,
+                    "helper",
+                    "relayup-helper must run elevated on Windows",
+                ));
+            }
             let config = HelperConfig::load(&config)?;
             helper::serve(&config)
         }

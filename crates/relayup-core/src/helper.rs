@@ -22,6 +22,11 @@ pub struct HelperConfig {
     pub socket_path: PathBuf,
     /// Only this uid may submit helper requests (Unix SO_PEERCRED).
     pub allowed_uid: u32,
+    /// Only this Windows account may submit helper requests. Required on
+    /// Windows, where the peer is identified by impersonating the named-pipe
+    /// client and comparing the token SID instead of a uid.
+    #[serde(default)]
+    pub allowed_account: Option<String>,
     pub product: String,
     pub install_root: PathBuf,
     pub work_root: PathBuf,
@@ -104,6 +109,25 @@ impl HelperConfig {
                 "helper socket path is empty",
             ));
         }
+        #[cfg(windows)]
+        {
+            let account = self.allowed_account.as_deref().unwrap_or_default();
+            if account.trim().is_empty() {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    "helper",
+                    "helper config must set allowed_account on Windows",
+                ));
+            }
+            let pipe = self.socket_path.to_string_lossy();
+            if !pipe.starts_with(r"\\.\pipe\") {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    "helper",
+                    format!("helper socket_path must be a named pipe path, got {pipe}"),
+                ));
+            }
+        }
         self.policy().validate()
     }
 
@@ -147,27 +171,103 @@ pub struct HelperResponse {
     pub journal: Option<Journal>,
 }
 
-/// Runs the helper accept loop. On Windows the named-pipe transport is not
-/// implemented yet and this returns `Unsupported`.
+/// Runs the helper accept loop. Unix listens on a socket, Windows on a named
+/// pipe; both authorize the peer before touching a journal.
 pub fn serve(config: &HelperConfig) -> Result<()> {
-    #[cfg(unix)]
-    {
-        platform::serve(config)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = config;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "helper",
-            "the privileged helper transport is only implemented on Unix",
-        ))
-    }
+    platform::serve(config)
 }
 
 /// Sends one request to a running helper and returns the resulting journal.
 pub fn request(socket: &Path, request: &HelperRequest) -> Result<Journal> {
     platform::request(socket, request)
+}
+
+/// Validates a helper request against the protected config, copies the payload
+/// into the protected staging area and applies the journal. Transport
+/// independent: the Unix socket and the Windows named pipe share this path.
+fn execute(config: &HelperConfig, request: &HelperRequest) -> Result<Journal> {
+    if request.protocol != HELPER_PROTOCOL {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            format!("unsupported helper protocol {}", request.protocol),
+        ));
+    }
+    let journal = journal::read(&request.journal_path)?;
+    if journal.update_id != request.update_id {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "helper",
+            "helper request update_id does not match the journal",
+        ));
+    }
+    if journal.product != config.product {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "helper",
+            "helper request product does not match the protected config",
+        ));
+    }
+    copy_payload(config, &journal, &request.payload_path)?;
+    let policy = config.policy();
+    crate::transaction::apply_journal(&request.journal_path, &policy)
+}
+
+fn copy_payload(config: &HelperConfig, journal: &Journal, source: &Path) -> Result<()> {
+    if !source.exists() {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "helper",
+            format!("payload {} does not exist", source.display()),
+        ));
+    }
+    let staging_root = config
+        .work_root
+        .join(format!("stage-{}", journal.update_id));
+    let destination = staging_root.join(&journal.payload_name);
+    // When the host already staged into the helper's work root the payload
+    // is verified in place; otherwise it is copied into the protected
+    // staging area first (never renamed straight from a user-writable path).
+    let already_staged = match (source.canonicalize(), destination.canonicalize()) {
+        (Ok(source), Ok(destination)) => source == destination,
+        _ => source == destination,
+    };
+    if !already_staged {
+        remove_any(&staging_root)?;
+        std::fs::create_dir_all(&staging_root)?;
+    }
+    if !already_staged {
+        match journal.install_mode {
+            InstallMode::Tree => {
+                copy_tree_limited(
+                    source,
+                    &destination,
+                    config.max_payload_bytes,
+                    config.max_payload_files,
+                )?;
+            }
+            InstallMode::File => {
+                let copied = copy_file_limited(source, &destination, config.max_payload_bytes)?;
+                if copied != journal.artifact_size {
+                    return Err(Error::new(
+                        ErrorCode::HashMismatch,
+                        "helper",
+                        "payload size does not match the journal",
+                    ));
+                }
+            }
+        }
+    }
+    let actual = sha256_entity(&destination, journal.install_mode == InstallMode::Tree)?;
+    if actual != journal.artifact_sha256 {
+        let _ = remove_any(&staging_root);
+        return Err(Error::new(
+            ErrorCode::HashMismatch,
+            "helper",
+            "copied payload hash does not match the journal",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -250,88 +350,7 @@ mod platform {
                 format!("invalid helper request: {error}"),
             )
         })?;
-        if request.protocol != HELPER_PROTOCOL {
-            return Err(Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                format!("unsupported helper protocol {}", request.protocol),
-            ));
-        }
-        let journal = journal::read(&request.journal_path)?;
-        if journal.update_id != request.update_id {
-            return Err(Error::new(
-                ErrorCode::InvalidJournal,
-                "helper",
-                "helper request update_id does not match the journal",
-            ));
-        }
-        if journal.product != config.product {
-            return Err(Error::new(
-                ErrorCode::InvalidJournal,
-                "helper",
-                "helper request product does not match the protected config",
-            ));
-        }
-        copy_payload(config, &journal, &request.payload_path)?;
-        let policy = config.policy();
-        crate::transaction::apply_journal(&request.journal_path, &policy)
-    }
-
-    fn copy_payload(config: &HelperConfig, journal: &Journal, source: &Path) -> Result<()> {
-        if !source.exists() {
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "helper",
-                format!("payload {} does not exist", source.display()),
-            ));
-        }
-        let staging_root = config
-            .work_root
-            .join(format!("stage-{}", journal.update_id));
-        let destination = staging_root.join(&journal.payload_name);
-        // When the host already staged into the helper's work root the payload
-        // is verified in place; otherwise it is copied into the protected
-        // staging area first (never renamed straight from a user-writable path).
-        let already_staged = match (source.canonicalize(), destination.canonicalize()) {
-            (Ok(source), Ok(destination)) => source == destination,
-            _ => source == destination,
-        };
-        if !already_staged {
-            remove_any(&staging_root)?;
-            std::fs::create_dir_all(&staging_root)?;
-        }
-        if !already_staged {
-            match journal.install_mode {
-                InstallMode::Tree => {
-                    copy_tree_limited(
-                        source,
-                        &destination,
-                        config.max_payload_bytes,
-                        config.max_payload_files,
-                    )?;
-                }
-                InstallMode::File => {
-                    let copied = copy_file_limited(source, &destination, config.max_payload_bytes)?;
-                    if copied != journal.artifact_size {
-                        return Err(Error::new(
-                            ErrorCode::HashMismatch,
-                            "helper",
-                            "payload size does not match the journal",
-                        ));
-                    }
-                }
-            }
-        }
-        let actual = sha256_entity(&destination, journal.install_mode == InstallMode::Tree)?;
-        if actual != journal.artifact_sha256 {
-            let _ = remove_any(&staging_root);
-            return Err(Error::new(
-                ErrorCode::HashMismatch,
-                "helper",
-                "copied payload hash does not match the journal",
-            ));
-        }
-        Ok(())
+        execute(config, &request)
     }
 
     pub fn request(socket: &Path, request: &HelperRequest) -> Result<Journal> {
@@ -432,17 +451,576 @@ mod platform {
         }
         Ok(credentials.uid)
     }
+
+    pub fn is_elevated() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
 }
 
-#[cfg(not(unix))]
+/// Whether the current process has the privileges the helper is designed to
+/// run with (root on Unix, an elevated Administrator token on Windows).
+pub fn is_elevated() -> bool {
+    platform::is_elevated()
+}
+
+#[cfg(windows)]
 mod platform {
     use super::*;
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LookupAccountNameW, RevertToSelf, TokenElevation, TokenUser,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
+        PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    };
+
+    const PIPE_BUFFER: u32 = 64 * 1024;
+    const CONNECT_WAIT_MS: u32 = 30_000;
+    const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+    const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    /// Owns a security descriptor parsed from SDDL so it outlives every
+    /// CreateNamedPipeW call and is freed exactly once.
+    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as _) };
+            }
+        }
+    }
+
+    impl SecurityDescriptor {
+        fn from_sddl(sddl: &str) -> Result<Self> {
+            let text = wide(sddl);
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+                ));
+            }
+            Ok(Self(descriptor))
+        }
+    }
+
+    pub fn serve(config: &HelperConfig) -> Result<()> {
+        let account = config.allowed_account.as_deref().unwrap_or_default().trim();
+        let allowed_sid = account_sid(account)?;
+        let pipe_name = wide(&config.socket_path.to_string_lossy());
+        // SYSTEM and Administrators always, plus exactly the account allowed to
+        // drive updates. Everybody else is rejected by the pipe ACL before a
+        // request is read.
+        let descriptor = SecurityDescriptor::from_sddl(&format!(
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{allowed_sid})"
+        ))?;
+        let attributes = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+
+        loop {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    pipe_name.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    PIPE_BUFFER,
+                    PIPE_BUFFER,
+                    0,
+                    &attributes,
+                )
+            };
+            if pipe == INVALID_HANDLE_VALUE {
+                return Err(last_error("CreateNamedPipeW"));
+            }
+            let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if !connected {
+                unsafe { CloseHandle(pipe) };
+                continue;
+            }
+            let response = match authorize_client(pipe, &allowed_sid) {
+                Ok(()) => handle_pipe(pipe, config),
+                Err(error) => Err(error),
+            };
+            let payload = match response {
+                Ok(journal) => HelperResponse {
+                    protocol: HELPER_PROTOCOL,
+                    ok: true,
+                    message: "applied".to_string(),
+                    journal: Some(journal),
+                },
+                Err(error) => HelperResponse {
+                    protocol: HELPER_PROTOCOL,
+                    ok: false,
+                    message: error.to_string(),
+                    journal: None,
+                },
+            };
+            let _ = write_line(pipe, &payload);
+            unsafe {
+                // Wait until the client has consumed the response: a plain
+                // DisconnectNamedPipe discards unread bytes and the client
+                // would see ERROR_PIPE_NOT_CONNECTED instead of the response.
+                FlushFileBuffers(pipe);
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+        }
+    }
+
+    /// Impersonates the pipe client and requires its token SID to equal the
+    /// account named in the protected config. Impersonation is always reverted,
+    /// including on the error path.
+    fn authorize_client(pipe: HANDLE, expected_sid: &str) -> Result<()> {
+        if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+            return Err(last_error("ImpersonateNamedPipeClient"));
+        }
+        let result = thread_user_sid();
+        unsafe { RevertToSelf() };
+        match result {
+            Ok(sid) if sid.eq_ignore_ascii_case(expected_sid) => Ok(()),
+            Ok(sid) => Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "helper",
+                format!("helper request from unauthorized Windows SID {sid}"),
+            )),
+            Err(error) => Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "helper",
+                format!("cannot verify pipe client: {}", error.message),
+            )),
+        }
+    }
+
+    fn handle_pipe(pipe: HANDLE, config: &HelperConfig) -> Result<Journal> {
+        let line = read_line(pipe, SERVER_READ_TIMEOUT)?;
+        let request: HelperRequest = serde_json::from_str(line.trim()).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                format!("invalid helper request: {error}"),
+            )
+        })?;
+        execute(config, &request)
+    }
+
+    pub fn request(pipe_path: &Path, request: &HelperRequest) -> Result<Journal> {
+        let name = wide(&pipe_path.to_string_lossy());
+        if unsafe { WaitNamedPipeW(name.as_ptr(), CONNECT_WAIT_MS) } == 0 {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "helper",
+                format!(
+                    "cannot connect to {} (win32 error {})",
+                    pipe_path.display(),
+                    unsafe { GetLastError() }
+                ),
+            ));
+        }
+        // SECURITY_SQOS_PRESENT + SECURITY_IMPERSONATION lets the elevated
+        // helper impersonate this client, which is how the SID check works.
+        let pipe = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            return Err(last_error("CreateFileW"));
+        }
+        let result = request_on_pipe(pipe, request);
+        unsafe { CloseHandle(pipe) };
+        result
+    }
+
+    fn request_on_pipe(pipe: HANDLE, request: &HelperRequest) -> Result<Journal> {
+        let bytes = serde_json::to_vec(request)
+            .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
+        write_all(pipe, &bytes)?;
+        write_all(pipe, b"\n")?;
+        let line = read_line(pipe, CLIENT_READ_TIMEOUT)?;
+        let response: HelperResponse = serde_json::from_str(line.trim()).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                format!("invalid helper response: {error}"),
+            )
+        })?;
+        if !response.ok {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                response.message,
+            ));
+        }
+        response.journal.ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                "helper response is missing the journal",
+            )
+        })
+    }
+
+    fn write_line(pipe: HANDLE, response: &HelperResponse) -> Result<()> {
+        let bytes = serde_json::to_vec(response)
+            .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
+        write_all(pipe, &bytes)?;
+        write_all(pipe, b"\n")
+    }
+
+    fn write_all(pipe: HANDLE, bytes: &[u8]) -> Result<()> {
+        let mut written_total = 0usize;
+        while written_total < bytes.len() {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    pipe,
+                    bytes[written_total..].as_ptr(),
+                    (bytes.len() - written_total) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("WriteFile"));
+            }
+            if written == 0 {
+                return Err(Error::new(
+                    ErrorCode::Internal,
+                    "helper",
+                    "named pipe write made no progress",
+                ));
+            }
+            written_total += written as usize;
+        }
+        Ok(())
+    }
+
+    /// Reads one newline-delimited message. Pipes have no read timeout, so the
+    /// caller's deadline is enforced by polling PeekNamedPipe before reading.
+    fn read_line(pipe: HANDLE, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let mut buffer = Vec::new();
+        loop {
+            let mut available = 0u32;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    pipe,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("PeekNamedPipe"));
+            }
+            if available == 0 {
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        ErrorCode::Timeout,
+                        "helper",
+                        "timed out waiting for named pipe data",
+                    ));
+                }
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+            let wanted = available.min(4096) as usize;
+            let mut chunk = vec![0u8; wanted];
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    pipe,
+                    chunk.as_mut_ptr(),
+                    wanted as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(last_error("ReadFile"));
+            }
+            for byte in &chunk[..read as usize] {
+                if *byte == b'\n' {
+                    return Ok(String::from_utf8_lossy(&buffer).trim().to_string());
+                }
+                buffer.push(*byte);
+                if buffer.len() > MAX_REQUEST_BYTES {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "helper",
+                        "helper message is too large",
+                    ));
+                }
+            }
+        }
+    }
+
+    pub fn is_elevated() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut _ as *mut c_void,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut size,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+
+    fn thread_user_sid() -> Result<String> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+            return Err(last_error("OpenThreadToken"));
+        }
+        let mut needed = 0u32;
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(last_error("GetTokenInformation"));
+        }
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        sid_to_string(user.User.Sid)
+    }
+
+    pub(super) fn account_sid(account: &str) -> Result<String> {
+        let name = wide(account);
+        let mut sid_len = 0u32;
+        let mut domain_len = 0u32;
+        let mut use_kind: i32 = 0;
+        // First call sizes the buffers and is expected to fail.
+        unsafe {
+            LookupAccountNameW(
+                std::ptr::null(),
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut sid_len,
+                std::ptr::null_mut(),
+                &mut domain_len,
+                &mut use_kind,
+            )
+        };
+        if sid_len == 0 {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                format!("cannot resolve Windows account {account}"),
+            ));
+        }
+        let mut sid = vec![0u32; (sid_len as usize).div_ceil(4)];
+        let mut domain = vec![0u16; domain_len as usize];
+        let ok = unsafe {
+            LookupAccountNameW(
+                std::ptr::null(),
+                name.as_ptr(),
+                sid.as_mut_ptr() as PSID,
+                &mut sid_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut use_kind,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("LookupAccountNameW"));
+        }
+        sid_to_string(sid.as_mut_ptr() as PSID)
+    }
+
+    fn sid_to_string(sid: PSID) -> Result<String> {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut raw) } == 0 {
+            return Err(last_error("ConvertSidToStringSidW"));
+        }
+        let text = unsafe { wide_ptr_to_string(raw) };
+        unsafe { LocalFree(raw as _) };
+        Ok(text)
+    }
+
+    unsafe fn wide_ptr_to_string(raw: *const u16) -> String {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(raw, len))
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_error(context: &str) -> Error {
+        let code = unsafe { GetLastError() };
+        let error_code = if code == ERROR_ACCESS_DENIED {
+            ErrorCode::PermissionDenied
+        } else {
+            ErrorCode::Internal
+        };
+        Error::new(
+            error_code,
+            "helper",
+            format!("{context} failed (win32 error {code})"),
+        )
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    use super::*;
+
+    pub fn serve(_config: &HelperConfig) -> Result<()> {
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "helper",
+            "the privileged helper transport is not implemented on this platform",
+        ))
+    }
 
     pub fn request(_socket: &Path, _request: &HelperRequest) -> Result<Journal> {
         Err(Error::new(
             ErrorCode::Unsupported,
             "helper",
-            "the privileged helper transport is only implemented on Unix",
+            "the privileged helper transport is not implemented on this platform",
         ))
+    }
+
+    pub fn is_elevated() -> bool {
+        false
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn unique_pipe() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!(r"\\.\pipe\relayup-test-{}-{nanos}", std::process::id())
+    }
+
+    fn test_config(pipe: String) -> HelperConfig {
+        HelperConfig {
+            schema: HELPER_CONFIG_SCHEMA,
+            socket_path: PathBuf::from(pipe),
+            allowed_uid: 0,
+            allowed_account: std::env::var("USERNAME").ok(),
+            product: "relayup-test".to_string(),
+            install_root: PathBuf::from(r"C:\relayup-test\install"),
+            work_root: PathBuf::from(r"C:\relayup-test\work"),
+            relaunch_exe: "app.exe".to_string(),
+            relaunch_args: Vec::new(),
+            manifest_public_keys: Vec::new(),
+            health_timeout_ms: 1_000,
+            health_grace_ms: 100,
+            keep_backups: 1,
+            max_payload_bytes: 1024,
+            max_payload_files: 10,
+        }
+    }
+
+    #[test]
+    fn resolves_the_current_account_sid() {
+        let account = std::env::var("USERNAME").unwrap();
+        let sid = platform::account_sid(&account).unwrap();
+        assert!(sid.starts_with("S-1-"), "{sid}");
+    }
+
+    /// Exercises the named-pipe transport end to end: pipe ACL, client SID
+    /// check, newline framing and the shared request validation path. The
+    /// request uses an unsupported protocol so no journal or payload is needed.
+    #[test]
+    fn named_pipe_rejects_unsupported_protocol() {
+        let pipe = unique_pipe();
+        let config = test_config(pipe.clone());
+        std::thread::spawn(move || {
+            let _ = platform::serve(&config);
+        });
+        let request = HelperRequest {
+            protocol: 999,
+            update_id: "update-1".to_string(),
+            journal_path: PathBuf::from(r"C:\relayup-test\journal.json"),
+            payload_path: PathBuf::from(r"C:\relayup-test\payload"),
+        };
+        let mut last = String::from("pipe never accepted a connection");
+        for _ in 0..200 {
+            match platform::request(Path::new(&pipe), &request) {
+                Ok(_) => panic!("helper accepted an unsupported protocol"),
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    last = error.message;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => {
+                    assert!(
+                        error.message.contains("unsupported helper protocol"),
+                        "{}",
+                        error.message
+                    );
+                    return;
+                }
+            }
+        }
+        panic!("named pipe helper did not come up: {last}");
     }
 }
