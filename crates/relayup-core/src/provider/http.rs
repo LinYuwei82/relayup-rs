@@ -24,6 +24,20 @@ pub struct HttpProvider {
 
 impl HttpProvider {
     pub fn new(manifest_url: impl Into<String>) -> Result<Self> {
+        Self::with_timeouts(
+            manifest_url,
+            Duration::from_secs(10),
+            Duration::from_secs(60),
+        )
+    }
+
+    /// Builds a provider with explicit connect/read timeouts. Tests use short
+    /// timeouts to exercise the timeout fallback path without waiting a minute.
+    pub fn with_timeouts(
+        manifest_url: impl Into<String>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<Self> {
         let manifest_url = manifest_url.into();
         if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
             return Err(Error::new(
@@ -33,8 +47,8 @@ impl HttpProvider {
             ));
         }
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(60))
+            .timeout_connect(connect_timeout)
+            .timeout_read(read_timeout)
             .build();
         Ok(Self {
             manifest_url,

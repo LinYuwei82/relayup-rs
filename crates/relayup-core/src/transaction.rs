@@ -237,8 +237,20 @@ impl Transaction {
     }
 
     fn swap(&mut self) -> Result<()> {
-        self.transition(JournalState::Applying)?;
         let install = self.policy.install_entity(self.journal.install_mode);
+        let install_parent = install.parent().unwrap_or_else(|| Path::new("."));
+        if !fsutil::same_volume(&self.new_path, install_parent)? {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "apply",
+                format!(
+                    "install root and work root must be on the same volume for an atomic swap: {} vs {}",
+                    install_parent.display(),
+                    self.new_path.display()
+                ),
+            ));
+        }
+        self.transition(JournalState::Applying)?;
 
         // A leftover `old` means a previous attempt stopped between renames.
         if self.old_path.exists() {
@@ -260,6 +272,7 @@ impl Transaction {
             })?;
         }
         failpoint::hit("after_install_to_old");
+        failpoint::hold("after_install_to_old");
 
         if !self.new_path.exists() {
             self.restore_old_after_failed_swap()?;
@@ -310,6 +323,13 @@ impl Transaction {
         }
         if self.old_path.exists() {
             self.rollback_inner()?;
+            self.transition(JournalState::RolledBack)?;
+            return Ok(());
+        }
+        if install.exists() {
+            // The swap never moved the install entity: the crash happened
+            // before the rename, or a sharing violation stopped it. The
+            // installed version is untouched, so roll back without deleting it.
             self.transition(JournalState::RolledBack)?;
             return Ok(());
         }

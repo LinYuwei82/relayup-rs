@@ -298,6 +298,63 @@ pub fn path_to_slash(path: &Path) -> Result<String> {
     Ok(value.replace('\\', "/"))
 }
 
+/// Whether two paths live on the same filesystem volume. The transaction swap
+/// is only atomic within one volume, so callers assert this before renaming.
+/// Missing paths are resolved through their nearest existing ancestor.
+pub fn same_volume(a: &Path, b: &Path) -> Result<bool> {
+    let a = nearest_existing(a)?;
+    let b = nearest_existing(b)?;
+    volume_id(&a).and_then(|left| volume_id(&b).map(|right| left == right))
+}
+
+fn nearest_existing(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    loop {
+        if current.exists() {
+            return Ok(current);
+        }
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "path",
+                    format!("no existing ancestor for {}", path.display()),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn volume_id(path: &Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(path)?.dev())
+}
+
+#[cfg(windows)]
+fn volume_id(path: &Path) -> Result<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info.dwVolumeSerialNumber)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_id(_path: &Path) -> Result<u64> {
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +376,18 @@ mod tests {
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
         assert_eq!(fs::read(path).unwrap(), b"two");
+    }
+
+    #[test]
+    fn paths_in_one_tempdir_share_a_volume() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(same_volume(root.path(), &root.path().join("missing/child")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn separate_filesystems_are_different_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!same_volume(root.path(), Path::new("/dev")).unwrap());
     }
 }

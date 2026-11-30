@@ -128,7 +128,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 - `artifact.sha256`：文件模式是文件 SHA-256；tree 模式是目录树哈希（见 3.4）。
 - `artifact.install_mode`：`tree`（默认）或 `file`。
 - `artifact.mirrors`：HTTP provider 的回退镜像，按顺序尝试。
-- `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；哈希不匹配、补丁不可用或 `install_mode: "tree"` 时回退全量 `artifact.url`。`FileProvider` 与 `HttpProvider` 都实现 `stage_delta`：HTTP 下载补丁后调用 `delta::apply_file` 流式应用，并再次核对目标 SHA-256。
+- `artifact.deltas`：单文件安装模式下的 RLDP2 补丁；补丁 404、下载超时、超过 `StageLimits`、应用失败、哈希不匹配或 `install_mode: "tree"` 时回退全量 `artifact.url`，主产物失败后再按 `artifact.mirrors` 顺序回退。`FileProvider` 与 `HttpProvider` 都实现 `stage_delta`：HTTP 下载补丁后调用 `delta::apply_file` 流式应用，并再次核对目标 SHA-256。
 - `artifact.archive` / `expanded_size`：`archive=true` 仅支持 tar / tar.gz / `.tgz` 的受控解包，`expanded_size` 用于解包上限；zip 返回 `Unsupported`。HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持。
 
 ### 3.2 签名方案
@@ -218,7 +218,7 @@ applied / health_wait / health_passed 失败
 
 ### 4.3 换入与回滚不变量
 
-- `work_root` 与安装根可以跨文件系统；payload 先物化到安装卷事务 `new/` 并复核哈希，之后所有换入/回滚都是同卷 rename。
+- `work_root` 与安装根可以跨文件系统；payload 先物化到安装卷事务 `new/` 并复核哈希，之后所有换入/回滚都是同卷 rename。`swap` 在进入 `applying` 之前用 `fsutil::same_volume`（Unix `st_dev`、Windows `dwVolumeSerialNumber`）断言，条件不满足时直接返回 `InvalidState`。
 - 目录换入：`install → old`，然后 `new → install`。
 - 单文件换入：同一顺序，目标为 `install_root/relaunch_exe`，`old`/`new` 是对应文件。
 - 回滚不先删除安装根：先把当前新实体改名为 `rejected`，再把 `old` rename 回原位；第二步失败时旧版仍在事务目录，可再次恢复。
@@ -336,12 +336,12 @@ macOS 与 Windows 都使用同一套 failpoint + 恢复逻辑；完整验证矩�
    - `old/new/rejected` 至少保留一份可恢复实体；
    - 恢复后安装根哈希必须等于其中之一的树哈希；
    - journal 最终只能是 `committed` 或 `rolled_back`。
-3. **文件占用测试**：用 `CreateFileW` 以不共享写的方式打开 `relaunch_exe`，触发换入失败，断言进入 `rollback_pending` 且旧版仍在；关闭句柄后 `recover` 成功。
-4. **同卷验证**：事务目录必须在安装根同卷（同 `VolumeId`）；跨卷 payload 只出现在 staging → `new` 的物化阶段。
-5. **真实崩溃**：除 failpoint 外，在 Windows CI 上用 Job Object/`TerminateProcess` 杀 updater，再恢复；用 `handle.exe` 或 `GetFinalPathNameByHandleW` 辅助确认没有半替换的句柄。
+3. **文件占用测试**（Windows 已执行）：e2e `locked_install_entity_fails_and_recovers_without_corruption` 用 `CreateFileW(GENERIC_READ, share_mode = 0)` 独占打开 install 实体，使 `Transaction::swap` 把 install 改名为 `old` 时失败。断言：update 返回 `FileLocked`、旧版内容原样保留（版本 1.0.0）、journal 停在 `applying`、updater stderr 含 `failed to move install entity to old`；关闭句柄后 `relayup recover` 把 journal 置为 `rolled_back`，同一 feed 重试到达 `committed` 2.0.0。为此 `recover_applying` 增加了“install 存在且 old 不存在”的安全分支，避免被占用后的 journal 卡在“no consistent install entity”。
+4. **同卷验证**（三平台已执行）：`fsutil::same_volume` 在 Unix 读 `st_dev`、Windows 读 `GetFileInformationByHandle().dwVolumeSerialNumber`（目录句柄带 `FILE_FLAG_BACKUP_SEMANTICS`），路径不存在时取最近存在的祖先。`Transaction::swap` 在 `transition(Applying)` 之前断言，跨卷直接返回 `InvalidState` 而不是换入中途失败；跨卷 payload 只出现在 staging → `new` 的物化阶段。单测 `paths_in_one_tempdir_share_a_volume`（全平台）与 `separate_filesystems_are_different_volumes`（Unix，比较 `/dev`）覆盖判定本身。
+5. **真实崩溃**（三平台已执行）：e2e `real_process_termination_between_renames_recovers` 通过 `RELAYUP_HOLD_FAILPOINT` 让 updater 在 install→old 之后暂停并写 marker 文件，再用 `process::terminate`（Windows `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess`，Unix `SIGKILL`）真实终止；等待退出后断言 journal 为 `applying`，`relayup recover` 后为 `rolled_back`、版本回到 1.0.0、事务目录可删除。Windows 侧覆盖 `TerminateProcess` 路径；未单独使用 Job Object（若把 updater 放进“退出即杀”的 Job 需 `CREATE_BREAKAWAY_FROM_JOB`，见 README 限制），也未直接调用 `GetFinalPathNameByHandleW`/`handle.exe`，半替换句柄由“恢复后事务目录可删除 + 版本与哈希断言”侧面确认。
 6. **原子性观测**：测试代码在换入前后轮询安装根；允许看到“旧版”或“新版”，不允许看到“不存在”或“混合”。
 
-第 1、2、6 条已在 macOS 与 Windows 执行（failpoint + 恢复 + 哈希断言）；第 3–5 条（文件占用、真实进程终止、同卷 `VolumeId` 断言）尚未执行。
+第 1、2、6 条已在 macOS 与 Windows 执行（failpoint + 恢复 + 哈希断言）；第 3–5 条已于 macOS、Windows、Debian 13 执行（Windows 覆盖文件占用与 `TerminateProcess`；三平台覆盖真实 `SIGKILL`/`TerminateProcess` 终止与同卷断言）。
 
 ### 7.4 构建与运行
 
@@ -369,15 +369,16 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：57 个 core 单元测试、8 个 HTTP 集成测试、15 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 85 个全部通过（2026-12-01 本机实跑）。新增覆盖包括 HTTP 增量 staging、`minimum_os` 拒绝、product 维度状态迁移、流式 `create_file`/`apply_file`、helper 优雅停止与服务模式配置传递。
+- `cargo test --workspace`：59 个 core 单元测试、13 个 HTTP 集成测试、16 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处 failpoint 崩溃恢复、真实进程终止恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 93 个全部通过（2026-12-01 本机实跑）。新增覆盖包括 HTTP 增量失败路径（补丁 404、坏补丁、超过 `StageLimits`、读超时、mirror 回退）、`fsutil::same_volume` 判定、被真实 `SIGKILL` 终止后的恢复、`minimum_os` 拒绝、product 维度状态迁移、流式 `create_file`/`apply_file`、helper 优雅停止与服务模式配置传递。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 - macOS 发布签名（真机，2026-12-01）：六个 release 二进制用 `Developer ID Application: Yuwei Lin (BMCUC4B6XX)` 加 hardened runtime 与 timestamp 签名，`codesign --verify --strict` 全部通过；DMG 签名后提交 `notarytool`，返回 `Accepted`（submission id 记录在本地验证输出），`stapler staple` + `validate` 通过，`spctl --assess --type open --context context:primary-signature` 返回 `accepted source=Notarized Developer ID`。裸 CLI 二进制用 `spctl --type execute` 会得到 "does not seem to be an app"（CLI 不走 app 评估），因此以 `codesign` 验证为准；tar.gz 内二进制与 DMG 内容同哈希，已随 DMG 公证。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：真机基线为 58 个 core 单元测试、7 个 HTTP 集成测试、15 个 CLI e2e、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 85 个全部通过。Windows 相比 macOS 多出核心平台测试（SID 解析、named pipe 拒绝不支持协议、`start_id` 等），HTTP 少 1 项（仅 Unix 的 executable 位断言）。
-- 当前 12600K 真机为 **58 core + 7 HTTP + 15 e2e + 3 FFI + 2 service = 85 项全部通过**（2026-12-01 实跑）；此前 `f3ba659` 的 CI 基线为 83 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
+- `cargo test --workspace`：真机基线为 59 个 core 单元测试、12 个 HTTP 集成测试、17 个 CLI e2e、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 93 个全部通过。Windows 相比 macOS 多出核心平台测试（SID 解析、named pipe 拒绝不支持协议、`start_id` 等）与 1 个独占句柄 e2e，HTTP 少 1 项（仅 Unix 的 executable 位断言）。
+- 当前 12600K 真机为 **59 core + 12 HTTP + 17 e2e + 3 FFI + 2 service = 93 项全部通过**（2026-12-01 实跑）；此前 `f3ba659` 的 CI 基线为 83 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行；e2e 多 1 项是 Windows 专属的文件占用测试。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
+- 崩溃恢复第 3–5 条（真机）：`real_process_termination_between_renames_recovers` 用 `RELAYUP_HOLD_FAILPOINT` 暂停 updater 后以 `TerminateProcess` 真实终止，`recover` 后 journal 为 `rolled_back`、版本回到 1.0.0、事务目录可删除；`locked_install_entity_fails_and_recovers_without_corruption` 用不共享写的 `CreateFileW` 独占 install 实体，update 返回 `FileLocked`、旧版保持完整，关闭句柄后 `recover` + 重试到达 `committed` 2.0.0；`fsutil::same_volume` 用 `dwVolumeSerialNumber` 判定，`swap` 在 `Applying` 之前断言同卷。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
 - helper 通道（真机）：新增 `privileged_helper_applies_the_handoff_over_a_named_pipe` e2e，用 `allowed_account` + `\\.\pipe\...` 配置启动 `relayup-helper`，`relayup update --helper-socket` 经 named pipe 提交，journal 为 `Committed`、安装版本 2.0.0；覆盖提权令牌、SID 校验、超时/错误响应路径。
@@ -399,7 +400,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：Debian 13 真机为 **84 项全部通过**（56 core + 8 HTTP + 15 e2e + 3 FFI + 2 service，2026-12-01 实跑）；此前 `f3ba659` 基线为 79 项。
+- `cargo test --workspace`：Debian 13 真机为 **92 项全部通过**（58 core + 13 HTTP + 16 e2e + 3 FFI + 2 service，2026-12-01 实跑）；此前 `f3ba659` 基线为 79 项。新增覆盖包括 HTTP 增量失败路径、`fsutil::same_volume`（`st_dev`）与 `SIGKILL` 真实终止后的恢复。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，Linux 侧未做 systemd 托管（不在范围）；会话结束进程即退出。

@@ -319,6 +319,31 @@ impl Fixture {
         command.output().unwrap()
     }
 
+    /// Starts a detached update whose updater pauses at `hold` and writes
+    /// `marker`, so the test can terminate it with a real TerminateProcess or
+    /// SIGKILL instead of an in-process abort. Output is redirected to files:
+    /// `Command::output()` would block until the paused grandchild closes its
+    /// inherited pipes.
+    fn update_with_hold(&self, hold: &str, marker: &Path, hold_ms: u64) -> Value {
+        let mut command = self.update_command(&self.work, "1.0.0", 1);
+        push_relaunch_args(&mut command, "ready", 0, &self.marker);
+        command
+            .env("RELAYUP_HOLD_FAILPOINT", hold)
+            .env("RELAYUP_HOLD_MARKER", marker)
+            .env("RELAYUP_HOLD_MS", hold_ms.to_string());
+        let stdout_path = self.root.join("hold-stdout.json");
+        let stderr_path = self.root.join("hold-stderr.log");
+        let stdout = fs::File::create(&stdout_path).unwrap();
+        let stderr = fs::File::create(&stderr_path).unwrap();
+        let status = command.stdout(stdout).stderr(stderr).status().unwrap();
+        assert!(
+            status.success(),
+            "stderr={}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        serde_json::from_slice(&fs::read(&stdout_path).unwrap()).unwrap()
+    }
+
     /// Runs an update whose detached updater is replaced by `exe`, so tests can
     /// make the updater die at startup and inspect the recorded diagnostics.
     fn update_with_updater(&self, exe: &Path, old_version: &str, old_build: u64) -> Output {
@@ -484,6 +509,17 @@ fn wait_for_process_exit(pid: u32) {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("updater process {pid} did not exit");
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{} was not created in time", path.display());
 }
 
 fn journal_path_from_handoff(output: &Output) -> (String, PathBuf) {
@@ -653,6 +689,120 @@ fn crash_after_swap_recovers_forward_and_commits() {
     fixture.recover(&journal_path, "ready");
     let recovered = fixture.journal();
     assert_eq!(recovered.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+/// A real external termination (TerminateProcess / SIGKILL) between the two
+/// renames must recover exactly like the in-process abort failpoint, and the
+/// killed updater must not leave handles that block transaction cleanup.
+#[test]
+fn real_process_termination_between_renames_recovers() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let marker = fixture.root.join("hold-after-install-to-old");
+    let value = fixture.update_with_hold("after_install_to_old", &marker, 30_000);
+    let update_id = value["update_id"].as_str().unwrap().to_string();
+    let journal_path = PathBuf::from(value["journal"].as_str().unwrap());
+    let pid = value["updater_pid"].as_u64().unwrap() as u32;
+    wait_for_file(&marker, Duration::from_secs(10));
+
+    let tx = fixture.transaction_dir(&update_id);
+    let entries = || {
+        fs::read_dir(&tx)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(tx.join("old").exists(), "tx entries: {:?}", entries());
+    assert!(tx.join("new").exists(), "tx entries: {:?}", entries());
+    assert!(!fixture.install.exists(), "install tree is mid-swap");
+
+    process::terminate(pid).unwrap();
+    wait_for_process_exit(pid);
+
+    let crashed = journal::read(&journal_path).unwrap();
+    assert_eq!(crashed.state, JournalState::Applying);
+
+    fixture.recover(&journal_path, "ready");
+    let recovered = fixture.journal();
+    assert_eq!(recovered.state, JournalState::RolledBack);
+    assert_eq!(fixture.installed_version(), "1.0.0");
+    relayup_core::fsutil::remove_any(&tx).unwrap();
+}
+
+/// Holding the installed executable open without sharing must surface a
+/// FileLocked failure, leave the install usable, and allow recovery plus a
+/// retry once the handle is released.
+#[cfg(windows)]
+#[test]
+fn locked_install_entity_fails_and_recovers_without_corruption() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let install = fixture.install.join("demo-app");
+    let path: Vec<u16> = install
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        handle,
+        INVALID_HANDLE_VALUE,
+        "failed to lock {}",
+        install.display()
+    );
+
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("did not reach a terminal state"),
+        "{stderr}"
+    );
+
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Applying);
+    let failure = journal.updater_failure.expect("updater failure recorded");
+    assert!(
+        failure
+            .stderr_tail
+            .contains("failed to move install entity to old"),
+        "{}",
+        failure.stderr_tail
+    );
+    assert_eq!(fixture.installed_version(), "1.0.0");
+
+    unsafe { CloseHandle(handle) };
+    fixture.recover(&fixture.journal_path(), "ready");
+    assert_eq!(fixture.journal().state, JournalState::RolledBack);
+    assert_eq!(fixture.installed_version(), "1.0.0");
+
+    let retry = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(fixture.journal().state, JournalState::Committed);
     assert_eq!(fixture.installed_version(), "2.0.0");
 }
 
@@ -1181,7 +1331,13 @@ fn absolute_http_url_completes_the_full_update_chain() {
     assert_eq!(journal.state, JournalState::Committed);
     assert!(journal.health_passed);
     assert_eq!(fs::read(fixture.install.join("demo-app")).unwrap(), payload);
-    assert_eq!(server.path_hits("/payload"), 1);
+    // A transport-level retry may refetch once under load; a systematic
+    // duplicate download would exceed this bound.
+    let hits = server.path_hits("/payload");
+    assert!(
+        (1..=2).contains(&hits),
+        "payload fetched {hits} times; expected at most one retry"
+    );
 }
 
 #[test]

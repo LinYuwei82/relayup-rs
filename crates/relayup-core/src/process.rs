@@ -540,6 +540,60 @@ pub fn wait_for_exit(pid: u32, timeout: Duration) -> Result<()> {
     .retryable())
 }
 
+/// Forcibly terminates a process. Tests use this to exercise a real
+/// TerminateProcess/SIGKILL crash instead of the in-process abort failpoint.
+pub fn terminate(pid: u32) -> Result<()> {
+    if pid == 0 {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error.into());
+            }
+        }
+        wait_for_exit(pid, Duration::from_secs(5))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            if !is_alive(pid) {
+                return Ok(());
+            }
+            let code = unsafe { GetLastError() };
+            return Err(Error::new(
+                ErrorCode::PermissionDenied,
+                "process",
+                format!("cannot open process {pid} for termination (win32 error {code})"),
+            ));
+        }
+        let terminated = unsafe { TerminateProcess(handle, 1) };
+        unsafe { CloseHandle(handle) };
+        if terminated == 0 {
+            let code = unsafe { GetLastError() };
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "process",
+                format!("TerminateProcess failed for {pid} (win32 error {code})"),
+            ));
+        }
+        wait_for_exit(pid, Duration::from_secs(5))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Ok(())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

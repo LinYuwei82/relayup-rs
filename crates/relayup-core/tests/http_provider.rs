@@ -3,6 +3,7 @@ use relayup_core::error::ErrorCode;
 use relayup_core::hash::sha256_bytes;
 use relayup_core::provider::http::HttpProvider;
 use relayup_core::provider::StageLimits;
+use relayup_core::provider::UpdateProvider;
 use relayup_core::signature::{KeyPair, Keyring};
 use relayup_core::UpdateManager;
 use serde_json::json;
@@ -162,8 +163,12 @@ fn build_feed_with(
 }
 
 fn manager(server: &TestServer, feed: &Feed) -> (UpdateManager, tempfile::TempDir) {
-    let work = tempfile::tempdir().unwrap();
     let provider = HttpProvider::new(format!("{}/feed/manifest.json", server.base)).unwrap();
+    manager_with(provider, feed)
+}
+
+fn manager_with(provider: HttpProvider, feed: &Feed) -> (UpdateManager, tempfile::TempDir) {
+    let work = tempfile::tempdir().unwrap();
     let keyring = Keyring::from_specs(std::slice::from_ref(&feed.spec)).unwrap();
     let manager = UpdateManager::new(
         "demo",
@@ -175,6 +180,38 @@ fn manager(server: &TestServer, feed: &Feed) -> (UpdateManager, tempfile::TempDi
     )
     .unwrap();
     (manager, work)
+}
+
+fn delta_base_and_target() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let base: Vec<u8> = (0..8192u32).flat_map(|value| value.to_le_bytes()).collect();
+    let mut target = base.clone();
+    target[512..516].copy_from_slice(b"rust");
+    target.extend_from_slice(b"http delta tail");
+    let patch = delta::create(&base, &target).unwrap();
+    (base, target, patch)
+}
+
+fn delta_feed(target: &[u8], base: &[u8], patch_size: usize, mirrors: serde_json::Value) -> Feed {
+    build_feed(
+        target,
+        json!({
+            "mirrors": mirrors,
+            "deltas": [{
+                "format": "rldp2",
+                "url": "patch.bin",
+                "from_sha256": sha256_bytes(base),
+                "to_sha256": sha256_bytes(target),
+                "size": patch_size
+            }]
+        }),
+    )
+}
+
+fn write_base(base: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("installed.bin");
+    std::fs::write(&path, base).unwrap();
+    (dir, path)
 }
 
 fn route_feed(feed: Arc<Feed>) -> Handler {
@@ -399,4 +436,176 @@ fn http_feed_requires_a_trusted_signature() {
     let (manager, _work) = manager(&server, &feed);
     let error = manager.check("1.0.0", 1).unwrap_err();
     assert_eq!(error.code, ErrorCode::SignatureInvalid);
+}
+
+#[test]
+fn http_delta_404_falls_back_to_the_full_artifact() {
+    let (base, target, patch) = delta_base_and_target();
+    let feed = Arc::new(delta_feed(&target, &base, patch.len(), json!([])));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/patch.bin" {
+            return Response {
+                status: 404,
+                declared_len: None,
+                body: b"missing".to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let (_dir, base_path) = write_base(&base);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager
+        .stage_with_base(&checked, Some(&base_path), StageLimits::default())
+        .unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), target);
+}
+
+#[test]
+fn http_delta_corrupt_patch_falls_back_to_the_full_artifact() {
+    let (base, target, patch) = delta_base_and_target();
+    let mut corrupt = patch.clone();
+    corrupt[0] ^= 0xff;
+    corrupt[1] ^= 0xff;
+    let feed = Arc::new(delta_feed(&target, &base, corrupt.len(), json!([])));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/patch.bin" {
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: corrupt.clone(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let (_dir, base_path) = write_base(&base);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager
+        .stage_with_base(&checked, Some(&base_path), StageLimits::default())
+        .unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), target);
+}
+
+#[test]
+fn http_delta_over_the_limit_falls_back_without_staging() {
+    let (base, target, patch) = delta_base_and_target();
+    assert!(patch.len() > 64, "patch must exceed the tiny test limit");
+    let feed = Arc::new(delta_feed(&target, &base, patch.len(), json!([])));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/patch.bin" {
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: patch.clone(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let artifact = checked.bundle.manifest.artifact.clone();
+    let (_dir, base_path) = write_base(&base);
+
+    let staging = tempfile::tempdir().unwrap();
+    let provider = HttpProvider::new(format!("{}/feed/manifest.json", server.base)).unwrap();
+    let delta = provider
+        .stage_delta(
+            &artifact,
+            &base_path,
+            staging.path(),
+            StageLimits {
+                max_bytes: 64,
+                max_files: 10,
+            },
+        )
+        .unwrap();
+    assert!(delta.is_none(), "over-limit patch must fall back");
+    assert!(!staging.path().join("payload").exists());
+    assert!(!staging.path().join("delta-0.rldp2").exists());
+}
+
+#[test]
+fn http_delta_timeout_falls_back_to_the_full_artifact() {
+    let (base, target, patch) = delta_base_and_target();
+    let feed = Arc::new(delta_feed(&target, &base, patch.len(), json!([])));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/patch.bin" {
+            std::thread::sleep(Duration::from_millis(400));
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: patch.clone(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let provider = HttpProvider::with_timeouts(
+        format!("{}/feed/manifest.json", server.base),
+        Duration::from_millis(200),
+        Duration::from_millis(150),
+    )
+    .unwrap();
+    let (manager, _work) = manager_with(provider, &feed);
+    let (_dir, base_path) = write_base(&base);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager
+        .stage_with_base(&checked, Some(&base_path), StageLimits::default())
+        .unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), target);
+}
+
+#[test]
+fn http_delta_failure_uses_the_artifact_mirror() {
+    let (base, target, patch) = delta_base_and_target();
+    let feed = Arc::new(delta_feed(
+        &target,
+        &base,
+        patch.len(),
+        json!(["mirror.bin"]),
+    ));
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&mirror_hits);
+    let feed_route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| match path {
+        "/feed/patch.bin" => Response {
+            status: 404,
+            declared_len: None,
+            body: b"missing patch".to_vec(),
+        },
+        "/feed/payload.bin" => Response {
+            status: 500,
+            declared_len: None,
+            body: b"primary down".to_vec(),
+        },
+        "/feed/mirror.bin" => {
+            counter.fetch_add(1, Ordering::SeqCst);
+            feed_route(index, path, range)
+        }
+        _ => feed_route(index, path, range),
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let (_dir, base_path) = write_base(&base);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager
+        .stage_with_base(&checked, Some(&base_path), StageLimits::default())
+        .unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), target);
+    assert!(
+        mirror_hits.load(Ordering::SeqCst) >= 1,
+        "expected the artifact mirror to be used"
+    );
 }

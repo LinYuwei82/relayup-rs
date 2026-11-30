@@ -26,7 +26,7 @@
 
 差异：relayup-rs 只覆盖核心更新链路；安装器 UI、稳定 bootstrapper 等产品化能力不在探索范围内，由 C++ 主线承担。
 
-- 单文件增量（RLDP2）对 `FileProvider` 与 `HttpProvider` 都可用：HTTP 会下载补丁、用本地基文件流式应用并核对目标哈希，补丁不可用或哈希不匹配时回退全量产物。
+- 单文件增量（RLDP2）对 `FileProvider` 与 `HttpProvider` 都可用：HTTP 会下载补丁、用本地基文件流式应用并核对目标哈希；补丁 404、坏补丁、超过 `StageLimits` 上限、下载超时或哈希不匹配时静默回退全量产物，主产物失败再按 `artifact.mirrors` 顺序回退。
 - rollout 分桶与 C++ 主线共用同一算法：`sha256(device_id|version|build)` 十六进制摘要前 8 位解析为 `u32` 再 `% 100`；共享测试向量固定在 `crates/relayup-core/tests/vectors/rollout_buckets.json`。
 
 ## 探索实验
@@ -171,9 +171,9 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 85 项全绿（57 core + 8 HTTP + 15 e2e + 3 FFI + 2 service）；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 85 项全绿（58 core + 7 HTTP + 15 e2e + 3 FFI + 2 service，12600K 真机）；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 84 项全绿（56 core + 8 HTTP + 15 e2e + 3 FFI + 2 service，Debian 13 真机）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 93 项全绿（59 core + 13 HTTP + 16 e2e + 3 FFI + 2 service）；HTTP 增量失败路径（404 / 坏补丁 / 超限 / 超时 / mirror 回退）、真实进程终止恢复与同卷断言的单测已覆盖；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 93 项全绿（59 core + 12 HTTP + 17 e2e + 3 FFI + 2 service，12600K 真机）；`TerminateProcess` 真实终止与独占句柄文件占用（`CreateFileW` 不共享）恢复实测；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 92 项全绿（58 core + 13 HTTP + 16 e2e + 3 FFI + 2 service，Debian 13 真机）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑；`SIGKILL` 真实终止恢复与同卷断言单测通过 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
 **测试计数来源：** CI 的 `Summarize test counts` step 把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；修改测试后以当次 CI 汇总为准，不再手工猜计数。
@@ -200,6 +200,8 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 - HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持，HTTP 会返回 `Unsupported`。
 - Windows 若把 updater 放进“退出即杀”的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job，否则可能中途被杀。
 - Windows 的 `process::start_id` 使用 `GetProcessTimes` 的进程创建时间，PID 复用防护在三个平台都有实际值。
+- 原子换入要求 work root 与 install root 在同一卷：`swap` 前用 `st_dev`（Unix）或 `dwVolumeSerialNumber`（Windows）断言，跨卷直接返回 `InvalidState`，不会走到一半才失败；staging → `new` 的物化阶段允许跨卷。
+- 崩溃恢复覆盖三类场景并有对应测试：failpoint `abort()`、真实进程终止（Windows `TerminateProcess` / Unix `SIGKILL`）、文件被独占占用（Windows `CreateFileW` 不共享打开 install 实体）。恢复后 journal 只会是 `committed` 或 `rolled_back`，事务目录可安全清理。
 - 流式 delta 的基文件索引有上限（约 26 万个窗口，超大文件按步长采样）；补丁质量可能下降，但 `apply_file` 的目标哈希校验保证正确性。
 
 ## 里程碑
