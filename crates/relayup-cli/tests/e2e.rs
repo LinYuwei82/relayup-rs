@@ -521,3 +521,168 @@ fn file_delta_update_commits_without_a_full_payload() {
     assert_eq!(journal.state, JournalState::Committed);
     assert_eq!(fs::read(fixture.install.join("demo-app")).unwrap(), target);
 }
+
+#[cfg(unix)]
+fn helper_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_relayup-helper"))
+}
+
+fn boot_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_relayup-boot"))
+}
+
+fn policy_args(command: &mut Command, fixture: &Fixture) {
+    command
+        .args(["--product", "demo"])
+        .args(["--install-root", fixture.install.to_str().unwrap()])
+        .args(["--work-root", fixture.work.to_str().unwrap()])
+        .args(["--public-key", &fixture.spec])
+        .args(["--relaunch-exe", "demo-app"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn privileged_helper_applies_the_handoff() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let socket = fixture.root.join("helper.sock");
+    let config_path = fixture.root.join("helper.json");
+    let uid = unsafe { libc::geteuid() };
+    let relaunch_args = vec![
+        "--version".to_string(),
+        "9.9.9".to_string(),
+        "--build".to_string(),
+        "99".to_string(),
+        "--health-mode".to_string(),
+        "ready".to_string(),
+        "--sleep-ms".to_string(),
+        "0".to_string(),
+        "--marker".to_string(),
+        fixture.marker.to_string_lossy().into_owned(),
+    ];
+    let config = json!({
+        "schema": 1,
+        "socket_path": socket,
+        "allowed_uid": uid,
+        "product": "demo",
+        "install_root": fixture.install,
+        "work_root": fixture.work,
+        "relaunch_exe": "demo-app",
+        "relaunch_args": relaunch_args,
+        "manifest_public_keys": [fixture.spec],
+        "health_timeout_ms": 3000,
+        "health_grace_ms": 5000,
+    });
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut helper = Command::new(helper_bin())
+        .args(["serve", "--config", config_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "helper socket did not appear");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut command = Command::new(relayup());
+    command.arg("update");
+    policy_args(&mut command, &fixture);
+    command
+        .args(["--feed", fixture.feed.to_str().unwrap()])
+        .args(["--current-version", "1.0.0", "--current-build", "1"])
+        .args(["--helper-socket", socket.to_str().unwrap()])
+        .args(["--health-timeout-ms", "3000"])
+        .args(["--health-grace-ms", "5000"])
+        .args(["--wait", "--wait-timeout-ms", "20000"]);
+    let output = command.output().unwrap();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+#[test]
+fn boot_recovers_the_newest_pending_journal() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let output = fixture.update("1.0.0", 1, "ready", 0, false, Some("after_install_to_old"));
+    let (_update_id, journal_path) = journal_path_from_handoff(&output);
+    wait_for_process_exit(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["updater_pid"]
+            .as_u64()
+            .unwrap() as u32,
+    );
+    assert!(!fixture.install.exists(), "install tree is mid-swap");
+
+    let mut command = Command::new(boot_bin());
+    command.arg("--recover-pending");
+    policy_args(&mut command, &fixture);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    run_ok(&mut command);
+
+    let journal = journal::read(&journal_path).unwrap();
+    assert_eq!(journal.state, JournalState::RolledBack);
+    assert_eq!(fixture.installed_version(), "1.0.0");
+}
+
+#[test]
+fn update_emits_ordered_jsonl_events() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let events = fixture.root.join("events.jsonl");
+
+    let mut command = Command::new(relayup());
+    command.arg("update");
+    policy_args(&mut command, &fixture);
+    command
+        .args(["--feed", fixture.feed.to_str().unwrap()])
+        .args(["--current-version", "1.0.0", "--current-build", "1"])
+        .args(["--updater", updater().to_str().unwrap()])
+        .args(["--health-timeout-ms", "3000"])
+        .args(["--health-grace-ms", "5000"])
+        .args(["--events", "jsonl"])
+        .args(["--events-file", events.to_str().unwrap()])
+        .args(["--wait", "--wait-timeout-ms", "20000"]);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    run_ok(&mut command);
+
+    let text = fs::read_to_string(&events).unwrap();
+    let states: Vec<String> = text
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let mut cursor = 0;
+    for expected in ["checking", "available", "staging", "staged", "handing_off"] {
+        let position = states[cursor..]
+            .iter()
+            .position(|state| state == expected)
+            .unwrap_or_else(|| panic!("missing {expected} event in {states:?}"));
+        cursor += position + 1;
+    }
+    assert_eq!(fixture.journal().state, JournalState::Committed);
+}

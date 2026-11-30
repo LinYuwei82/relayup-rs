@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use relayup_cli::common::{
-    build_manager, manifest_json, stage_limits, wait_for_terminal_journal, FeedArgs, PolicyArgs,
-    TrustArgs,
+    attach_events, build_manager, manifest_json, stage_limits, wait_for_terminal_journal,
+    EventArgs, FeedArgs, PolicyArgs, TrustArgs,
 };
 use relayup_core::error::{Error, ErrorCode, Result};
 use relayup_core::journal::{self, Journal};
@@ -62,6 +62,8 @@ enum Command {
         /// Add random 0..=N seconds of jitter between repeated checks.
         #[arg(long, default_value_t = 0)]
         jitter_seconds: u64,
+        #[command(flatten)]
+        events: EventArgs,
     },
     /// Check, stage, write the handoff journal and start the updater.
     Update {
@@ -77,6 +79,12 @@ enum Command {
         wait: bool,
         #[arg(long, default_value_t = 60_000)]
         wait_timeout_ms: u64,
+        /// Send the apply request to a running relayup-helper instead of
+        /// spawning relayup-updater directly.
+        #[arg(long)]
+        helper_socket: Option<PathBuf>,
+        #[command(flatten)]
+        events: EventArgs,
     },
     /// Resume a transaction from a handoff journal.
     Recover {
@@ -89,6 +97,11 @@ enum Command {
     Status {
         #[arg(long)]
         journal: PathBuf,
+    },
+    /// Verify the platform code signature of an executable or app bundle.
+    PlatformVerify {
+        #[arg(long)]
+        path: PathBuf,
     },
     /// Create or apply a native RLDP2 binary delta.
     Delta {
@@ -144,16 +157,32 @@ fn run() -> Result<()> {
             feed,
             repeat_seconds,
             jitter_seconds,
-        } => check(&trust, &feed, repeat_seconds, jitter_seconds),
+            events,
+        } => check(&trust, &feed, repeat_seconds, jitter_seconds, &events),
         Command::Update {
             policy,
             feed,
             updater,
             wait,
             wait_timeout_ms,
-        } => update(&policy, &feed, updater.as_deref(), wait, wait_timeout_ms),
+            helper_socket,
+            events,
+        } => update(
+            &policy,
+            &feed,
+            updater.as_deref(),
+            wait,
+            wait_timeout_ms,
+            helper_socket.as_deref(),
+            &events,
+        ),
         Command::Recover { journal, policy } => recover(&journal, &policy),
         Command::Status { journal } => status(&journal),
+        Command::PlatformVerify { path } => {
+            let report = relayup_core::platform::verify(&path)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Command::Delta { action } => delta(action),
     }
 }
@@ -223,9 +252,10 @@ fn check(
     feed: &FeedArgs,
     repeat_seconds: u64,
     jitter_seconds: u64,
+    events: &EventArgs,
 ) -> Result<()> {
     if repeat_seconds == 0 {
-        return check_once(trust, feed);
+        return check_once(trust, feed, events);
     }
     let mut scheduler = AutoCheckScheduler::new(
         Duration::from_secs(repeat_seconds),
@@ -234,7 +264,7 @@ fn check(
     );
     loop {
         if scheduler.poll(Instant::now()).is_some() {
-            if let Err(error) = check_once(trust, feed) {
+            if let Err(error) = check_once(trust, feed, events) {
                 eprintln!(
                     "{}",
                     serde_json::to_string(&error).unwrap_or_else(|_| error.to_string())
@@ -246,8 +276,9 @@ fn check(
     }
 }
 
-fn check_once(trust: &TrustArgs, feed: &FeedArgs) -> Result<()> {
+fn check_once(trust: &TrustArgs, feed: &FeedArgs, events: &EventArgs) -> Result<()> {
     let manager = build_manager(trust, feed)?;
+    attach_events(&manager, events)?;
     let result = manager.check(&feed.current_version, feed.current_build)?;
     match result.checked {
         Some(checked) => println!(
@@ -275,6 +306,8 @@ fn update(
     updater: Option<&Path>,
     wait: bool,
     wait_timeout_ms: u64,
+    helper_socket: Option<&Path>,
+    events: &EventArgs,
 ) -> Result<()> {
     let trust = TrustArgs {
         product: policy.product.clone(),
@@ -282,6 +315,7 @@ fn update(
         public_keys: policy.public_keys.clone(),
     };
     let manager = build_manager(&trust, feed)?;
+    attach_events(&manager, events)?;
     let result = manager.check(&feed.current_version, feed.current_build)?;
     let checked = match result.checked {
         Some(checked) => checked,
@@ -310,6 +344,35 @@ fn update(
     };
     let base = base.exists().then_some(base);
     let staged = manager.stage_with_base(&checked, base.as_deref(), stage_limits(&apply_policy))?;
+
+    if let Some(socket) = helper_socket {
+        let (journal, journal_path) = manager.prepare_handoff(&staged, &apply_policy)?;
+        let request = relayup_core::helper::HelperRequest {
+            protocol: relayup_core::helper::HELPER_PROTOCOL,
+            update_id: journal.update_id.clone(),
+            journal_path: journal_path.clone(),
+            payload_path: staged.payload.clone(),
+        };
+        relayup_core::helper::request(socket, &request)?;
+        if wait {
+            let journal =
+                wait_for_terminal_journal(&journal_path, Duration::from_millis(wait_timeout_ms))?;
+            println!("{}", serde_json::to_string_pretty(&journal)?);
+        } else {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "available": true,
+                    "state": "handed_off",
+                    "helper": true,
+                    "update_id": journal.update_id,
+                    "journal": journal_path,
+                })
+            );
+        }
+        return Ok(());
+    }
+
     let updater = match updater {
         Some(path) => path.to_path_buf(),
         None => default_updater_path()?,

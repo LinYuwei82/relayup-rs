@@ -68,6 +68,46 @@ impl PolicyArgs {
 }
 
 #[derive(Args, Clone, Debug)]
+pub struct EventArgs {
+    /// Progress output: none, console or jsonl.
+    #[arg(long, default_value = "none")]
+    pub events: String,
+    /// Optional event output file (defaults to stderr).
+    #[arg(long)]
+    pub events_file: Option<PathBuf>,
+}
+
+pub fn attach_events(manager: &UpdateManager, args: &EventArgs) -> Result<()> {
+    use relayup_core::events::{ConsoleSink, JsonLineSink};
+    use std::io::Write;
+
+    if args.events == "none" {
+        return Ok(());
+    }
+    let writer: Box<dyn Write + Send> = match &args.events_file {
+        Some(path) => Box::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?,
+        ),
+        None => Box::new(std::io::stderr()),
+    };
+    match args.events.as_str() {
+        "console" => manager.set_event_sink(Box::new(ConsoleSink::new(writer))),
+        "jsonl" => manager.set_event_sink(Box::new(JsonLineSink::new(writer))),
+        other => {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "events",
+                format!("unknown event format: {other}"),
+            ))
+        }
+    }
+    Ok(())
+}
+
+#[derive(Args, Clone, Debug)]
 pub struct FeedArgs {
     #[arg(long)]
     pub feed: PathBuf,
@@ -114,6 +154,8 @@ pub fn manifest_json(manifest: &Manifest, update_id: &str, key_id: &str) -> serd
         "version": manifest.version,
         "build": manifest.build,
         "channel": manifest.channel,
+        "rollout": manifest.rollout,
+        "mandatory": manifest.mandatory,
         "release_notes": manifest.release_notes,
         "release_notes_url": manifest.release_notes_url,
         "update_id": update_id,

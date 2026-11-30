@@ -22,10 +22,21 @@ path = "src/bin/relayup-updater.rs"
 name = "relayup-demo-app"
 path = "src/bin/relayup-demo-app.rs"
 
+[[bin]]
+name = "relayup-helper"
+path = "src/bin/relayup-helper.rs"
+
+[[bin]]
+name = "relayup-boot"
+path = "src/bin/relayup-boot.rs"
+
 [dependencies]
 relayup-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

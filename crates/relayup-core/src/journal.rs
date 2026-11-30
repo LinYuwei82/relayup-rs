@@ -220,6 +220,41 @@ pub fn journal_path(work_root: &Path, update_id: &str) -> PathBuf {
     work_root.join(format!("journal-{update_id}.json"))
 }
 
+/// Returns pending (non-terminal) handoff journals, newest first. Unreadable
+/// journals are skipped so one corrupt file cannot block recovery of others.
+pub fn find_pending(work_root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(work_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut pending: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_journal = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.starts_with("journal-") && name.ends_with(".json"))
+            .unwrap_or(false);
+        if !is_journal {
+            continue;
+        }
+        match read(&path) {
+            Ok(journal) if !journal.state.is_terminal() => {
+                let modified = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                pending.push((modified, path));
+            }
+            _ => {}
+        }
+    }
+    pending.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    pending.truncate(limit);
+    Ok(pending.into_iter().map(|(_, path)| path).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -339,8 +339,18 @@ cargo test             # 单元 + 集成 + e2e（macOS 本机）
 
 ## 8. 里程碑
 
-- **M0（本期）**：workspace、本地 file feed、Ed25519、全量 tree/file 事务、健康握手、回滚、崩溃恢复、CLI、文档、macOS e2e。
-- **M1**：HTTP provider（HTTPS、多 CDN、续传）、自动检查。
-- **M2**：archive（受控解包 + `expanded_size`）、文件级/二进制增量。
-- **M3**：三平台特权 helper、平台签名/公证、bootstrapper、更新器自更新。
-- **M4**：安装器 UI 事件、灰度/渠道运营能力、C ABI/其他语言绑定。
+- **M0（已完成）**：workspace、本地 file feed、Ed25519、全量 tree/file 事务、健康握手、回滚、崩溃恢复、CLI、文档、macOS e2e。
+- **M1（已完成）**：`HttpProvider`（HTTPS、镜像回退、Range 续传、超时与 5xx/传输错误重试、大小上限）、`AutoCheckScheduler`（interval + jitter + check-on-start）、CLI feed URL 与 `--repeat-seconds`。
+- **M2（已完成，zip 降级）**：`archive`（tar/tar.gz 受控解包，拒绝链接/越界路径，`expanded_size` 与文件数上限）；`delta` 为自研有界 RLDP2 二进制补丁（base/target 哈希、输出上限），用于**单文件安装模式**，树级增量暂不实现并回退全量；zip 解包未做，返回 `Unsupported`。
+- **M3（Unix 已完成，Windows/自更新未做）**：
+  - `relayup-helper`：helper protocol 2，受保护 `HelperConfig`（拒绝 group/other 可写），Unix socket + `SO_PEERCRED`（Linux）/ `LOCAL_PEERCRED`（macOS）客户端校验，payload 复制后复核哈希再执行事务；`relayup update --helper-socket` 走该通道。Windows named pipe/UAC 仍未实现，返回 `Unsupported`。
+  - `relayup-boot`：监督应用、早期退出后恢复 journal、`--recover-pending` 扫描最新未完成 handoff。
+  - `platform`：macOS `codesign --verify --deep --strict` + `spctl -a -t exec`，其他平台 `Unsupported`。
+  - 更新器自更新未实现（设计保留，不在本里程碑冒充完成）。
+- **M4（已完成，C ABI 最小集）**：`events`（`UpdateEvent`、`console`/`jsonl` sink，`relayup check/update --events ... --events-file ...`）；清单新增 `mandatory`，check 输出带 `channel/rollout/mandatory`；`relayup-ffi` 提供 `relayup_rs_check_file_feed` / `relayup_rs_version` / `relayup_rs_free_string` 与 `include/relayup.h`，仅覆盖 check，apply 仍由 `relayup-updater` 进程完成。
+
+### 8.1 当前验证基线（macOS）
+
+- `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
+- `cargo test --workspace`：36 个 core 单元测试、5 个 HTTP 集成测试、10 个 CLI e2e（commit、健康失败回滚、超时回滚、两处崩溃恢复、archive、纯 delta、helper、boot 恢复、事件顺序）、3 个 FFI 测试，全部通过。
+- 未实测：Windows 事务/named pipe、Linux 运行、真实 root 提权、macOS 公证、zip、更新器自更新。

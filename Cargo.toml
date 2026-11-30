@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/relayup-core",
     "crates/relayup-cli",
+    "crates/relayup-ffi",
 ]
 
 [workspace.package]

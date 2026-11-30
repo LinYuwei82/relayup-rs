@@ -62,6 +62,10 @@ pub struct Manifest {
     pub channel: String,
     #[serde(default = "default_rollout", deserialize_with = "deserialize_rollout")]
     pub rollout: u16,
+    /// Marks the release as mandatory for host UI/operations. The transaction
+    /// semantics are unchanged; hosts may not skip it in their presentation.
+    #[serde(default)]
+    pub mandatory: bool,
     #[serde(default, alias = "minimum_system_version")]
     pub minimum_os: Option<String>,
     #[serde(default, alias = "supported_architectures")]

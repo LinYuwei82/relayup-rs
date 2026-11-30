@@ -1,4 +1,5 @@
 use crate::error::{Error, ErrorCode, Result};
+use crate::events::{EventSink, UpdateEvent};
 use crate::journal::{self, Journal};
 use crate::manifest::Manifest;
 use crate::policy::ApplyPolicy;
@@ -7,6 +8,7 @@ use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
 use crate::signature::Keyring;
 use crate::state;
 use crate::version;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 pub struct UpdateManager {
@@ -16,6 +18,8 @@ pub struct UpdateManager {
     product: String,
     channel: String,
     device_id: Option<String>,
+    events: RefCell<Option<Box<dyn EventSink>>>,
+    event_seq: Cell<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +69,8 @@ impl UpdateManager {
             product: product.into(),
             channel: channel.into(),
             device_id,
+            events: RefCell::new(None),
+            event_seq: Cell::new(0),
         })
     }
 
@@ -72,7 +78,69 @@ impl UpdateManager {
         &self.product
     }
 
+    /// Registers a progress sink for host UIs and console frontends.
+    pub fn set_event_sink(&self, sink: Box<dyn EventSink>) {
+        *self.events.borrow_mut() = Some(sink);
+    }
+
+    fn emit(
+        &self,
+        state: &str,
+        message: impl Into<String>,
+        update_id: Option<String>,
+        progress: Option<u8>,
+    ) {
+        let mut slot = self.events.borrow_mut();
+        if let Some(sink) = slot.as_mut() {
+            let seq = self.event_seq.get() + 1;
+            self.event_seq.set(seq);
+            sink.emit(&UpdateEvent::new(
+                seq,
+                state,
+                message.into(),
+                update_id,
+                progress,
+            ));
+        }
+    }
+
     pub fn check(&self, current_version: &str, current_build: u64) -> Result<CheckResult> {
+        self.emit(
+            "checking",
+            format!("{} {}+{}", self.product, current_version, current_build),
+            None,
+            None,
+        );
+        match self.check_inner(current_version, current_build) {
+            Ok(result) => {
+                if let Some(checked) = &result.checked {
+                    self.emit(
+                        "available",
+                        format!(
+                            "{}+{}",
+                            checked.bundle.manifest.version, checked.bundle.manifest.build
+                        ),
+                        Some(checked.update_id.clone()),
+                        None,
+                    );
+                } else {
+                    self.emit(
+                        "up_to_date",
+                        result.reason.clone().unwrap_or_default(),
+                        None,
+                        None,
+                    );
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                self.emit("failed", error.to_string(), None, None);
+                Err(error)
+            }
+        }
+    }
+
+    fn check_inner(&self, current_version: &str, current_build: u64) -> Result<CheckResult> {
         let bundle = self.provider.fetch_manifest()?;
         bundle.manifest.validate()?;
         let key_id = self.keyring.verify_manifest(
@@ -179,6 +247,43 @@ impl UpdateManager {
         base: Option<&Path>,
         limits: StageLimits,
     ) -> Result<StagedUpdate> {
+        self.emit(
+            "staging",
+            format!(
+                "{}+{}",
+                checked.bundle.manifest.version, checked.bundle.manifest.build
+            ),
+            Some(checked.update_id.clone()),
+            None,
+        );
+        match self.stage_impl(checked, base, limits) {
+            Ok(staged) => {
+                self.emit(
+                    "staged",
+                    staged.payload.display().to_string(),
+                    Some(checked.update_id.clone()),
+                    Some(100),
+                );
+                Ok(staged)
+            }
+            Err(error) => {
+                self.emit(
+                    "failed",
+                    error.to_string(),
+                    Some(checked.update_id.clone()),
+                    None,
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn stage_impl(
+        &self,
+        checked: &CheckedUpdate,
+        base: Option<&Path>,
+        limits: StageLimits,
+    ) -> Result<StagedUpdate> {
         let staging_root = self.work_root.join(format!("stage-{}", checked.update_id));
         if staging_root.exists() {
             crate::fsutil::remove_any(&staging_root)?;
@@ -209,12 +314,13 @@ impl UpdateManager {
         })
     }
 
-    pub fn handoff(
+    /// Writes the handoff journal without spawning an updater. Used by the
+    /// privileged-helper flow, where the helper process applies the journal.
+    pub fn prepare_handoff(
         &self,
         staged: &StagedUpdate,
-        updater_exe: &Path,
         policy: &ApplyPolicy,
-    ) -> Result<HandoffReceipt> {
+    ) -> Result<(Journal, PathBuf)> {
         policy.validate()?;
         if policy.product != self.product {
             return Err(Error::new(
@@ -241,6 +347,23 @@ impl UpdateManager {
         );
         let journal_path = journal::journal_path(&self.work_root, &update_id);
         journal::write(&journal, &journal_path)?;
+        Ok((journal, journal_path))
+    }
+
+    pub fn handoff(
+        &self,
+        staged: &StagedUpdate,
+        updater_exe: &Path,
+        policy: &ApplyPolicy,
+    ) -> Result<HandoffReceipt> {
+        let (_journal, journal_path) = self.prepare_handoff(staged, policy)?;
+        let update_id = staged.checked.update_id.clone();
+        self.emit(
+            "handing_off",
+            updater_exe.display().to_string(),
+            Some(update_id.clone()),
+            None,
+        );
 
         let mut args = vec![
             "apply".to_string(),
@@ -274,7 +397,7 @@ impl UpdateManager {
             args.push(arg.clone());
         }
 
-        let updater_pid = process::spawn_detached(
+        let result = process::spawn_detached(
             updater_exe,
             &args,
             &SpawnOptions {
@@ -282,13 +405,18 @@ impl UpdateManager {
                 environment: Vec::new(),
                 inherit_stdio: false,
             },
-        )?;
-
-        Ok(HandoffReceipt {
-            journal_path,
-            updater_pid,
-            update_id,
-        })
+        );
+        match result {
+            Ok(updater_pid) => Ok(HandoffReceipt {
+                journal_path,
+                updater_pid,
+                update_id,
+            }),
+            Err(error) => {
+                self.emit("failed", error.to_string(), Some(update_id), None);
+                Err(error)
+            }
+        }
     }
 }
 

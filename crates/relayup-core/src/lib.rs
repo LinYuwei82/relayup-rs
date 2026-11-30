@@ -1,14 +1,17 @@
 pub mod archive;
 pub mod delta;
 pub mod error;
+pub mod events;
 pub mod failpoint;
 pub mod fsutil;
 pub mod hash;
 pub mod health;
+pub mod helper;
 pub mod journal;
 pub mod lock;
 pub mod manager;
 pub mod manifest;
+pub mod platform;
 pub mod policy;
 pub mod process;
 pub mod provider;
