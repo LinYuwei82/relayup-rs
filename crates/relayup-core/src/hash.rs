@@ -63,6 +63,15 @@ pub fn sha256_tree(root: &Path) -> Result<String> {
                 hasher.update(entry.hash.as_bytes());
                 hasher.update([0]);
             }
+            EntryKind::Link(target) => {
+                // 链接以 `L` 前缀单独成项，不影响无链接目录树的旧哈希。
+                hasher.update(b"L\0");
+                hasher.update(entry.path.as_bytes());
+                hasher.update([0]);
+                hasher.update(b"link:");
+                hasher.update(target.as_bytes());
+                hasher.update([0]);
+            }
         }
     }
     Ok(hex::encode(hasher.finalize()))
@@ -78,6 +87,7 @@ struct Entry {
 enum EntryKind {
     Dir,
     File,
+    Link(String),
 }
 
 fn collect(root: &Path, current: &Path, entries: &mut Vec<Entry>) -> Result<()> {
@@ -89,17 +99,28 @@ fn collect(root: &Path, current: &Path, entries: &mut Vec<Entry>) -> Result<()> 
     children.sort();
     for child in children {
         let meta = fs::symlink_metadata(&child)?;
-        if meta.file_type().is_symlink() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "hash",
-                format!("symbolic link is not allowed: {}", child.display()),
-            ));
-        }
         let relative =
             path_to_slash(child.strip_prefix(root).map_err(|_| {
                 Error::new(ErrorCode::Internal, "hash", "failed to strip tree root")
             })?)?;
+        if meta.file_type().is_symlink() {
+            if !crate::links::PAYLOAD_SYMLINKS_ALLOWED {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "hash",
+                    format!("symbolic link is not allowed: {}", child.display()),
+                ));
+            }
+            let target = fs::read_link(&child)?;
+            crate::links::validate_link_target(Path::new(&relative), &target, "hash")?;
+            entries.push(Entry {
+                path: relative,
+                kind: EntryKind::Link(path_to_slash(&target)?),
+                size: 0,
+                hash: String::new(),
+            });
+            continue;
+        }
         if meta.is_dir() {
             entries.push(Entry {
                 path: relative,
@@ -157,14 +178,18 @@ mod tests {
         assert_ne!(first, third);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rejects_symlinks_in_tree() {
-        #[cfg(unix)]
-        {
-            let root = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink("/etc/passwd", root.path().join("link")).unwrap();
-            assert!(sha256_tree(root.path()).is_err());
-        }
+    fn safe_relative_links_are_hashed_and_escaping_links_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("app"), b"binary").unwrap();
+        let without_link = sha256_tree(root.path()).unwrap();
+        std::os::unix::fs::symlink("app", root.path().join("app-link")).unwrap();
+        let with_link = sha256_tree(root.path()).unwrap();
+        assert_ne!(without_link, with_link);
+
+        std::os::unix::fs::symlink("/etc/passwd", root.path().join("escape")).unwrap();
+        assert!(sha256_tree(root.path()).is_err());
     }
 
     #[test]

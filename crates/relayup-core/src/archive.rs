@@ -67,7 +67,43 @@ fn unpack_tar<R: Read>(
             set_mode(&target, header.mode().unwrap_or(0o755) & 0o777);
             continue;
         }
-        if !header.entry_type().is_file() {
+        if header.entry_type().is_symlink() {
+            if !crate::links::PAYLOAD_SYMLINKS_ALLOWED {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "archive",
+                    format!("当前平台归档不允许符号链接: {}", relative.display()),
+                ));
+            }
+            let link = entry
+                .link_name()
+                .map_err(archive_error)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidManifest,
+                        "archive",
+                        format!("符号链接缺少目标: {}", relative.display()),
+                    )
+                })?;
+            files += 1;
+            if files > max_files {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "archive",
+                    format!("archive exceeds {max_files} files"),
+                ));
+            }
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(Error::new(
+                    ErrorCode::InvalidManifest,
+                    "archive",
+                    format!("archive symlink already exists: {}", relative.display()),
+                ));
+            }
+            crate::links::make_symlink(&relative, &link, &target, "archive")?;
+            continue;
+        }
+        if header.entry_type().is_hard_link() || !header.entry_type().is_file() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 "archive",
@@ -211,7 +247,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlink_entries() {
+    fn rejects_absolute_symlink_entries() {
         let root = tempfile::tempdir().unwrap();
         let archive = root.path().join("payload.tar.gz");
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -228,12 +264,44 @@ mod tests {
             builder.finish().unwrap();
         }
         fs::write(&archive, encoder.finish().unwrap()).unwrap();
-        assert_eq!(
-            unpack(&archive, &root.path().join("out"), 1024, 10, None)
-                .unwrap_err()
-                .code,
-            ErrorCode::Unsupported
+        let code = unpack(&archive, &root.path().join("out"), 1024, 10, None)
+            .unwrap_err()
+            .code;
+        assert!(
+            matches!(code, ErrorCode::Unsupported | ErrorCode::InvalidManifest),
+            "unexpected code: {code:?}"
         );
         let _ = io::sink().flush();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracts_safe_relative_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("payload.tar.gz");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        {
+            let mut builder = Builder::new(&mut encoder);
+            let mut file = Header::new_gnu();
+            file.set_size(1);
+            file.set_mode(0o644);
+            file.set_cksum();
+            builder.append_data(&mut file, "target", &b"x"[..]).unwrap();
+            let mut link = Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            link.set_cksum();
+            builder
+                .append_link(&mut link, "link", "target")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        fs::write(&archive, encoder.finish().unwrap()).unwrap();
+        let out = root.path().join("out");
+        unpack(&archive, &out, 1024, 10, Some(1)).unwrap();
+        let meta = fs::symlink_metadata(out.join("link")).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(fs::read(out.join("link")).unwrap(), b"x");
     }
 }

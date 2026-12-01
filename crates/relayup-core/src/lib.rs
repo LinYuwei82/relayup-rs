@@ -8,6 +8,7 @@ pub mod hash;
 pub mod health;
 pub mod helper;
 pub mod journal;
+pub mod links;
 pub mod lock;
 pub mod manager;
 pub mod manifest;

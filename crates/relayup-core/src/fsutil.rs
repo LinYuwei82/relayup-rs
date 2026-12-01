@@ -203,7 +203,14 @@ pub fn sanitize_nonce(nonce: &str) -> String {
 }
 
 pub fn copy_file_limited(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> {
-    let meta = fs::metadata(src)?;
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::new(
+            ErrorCode::InvalidManifest,
+            "materialize",
+            format!("{} must not be a symbolic link", src.display()),
+        ));
+    }
     if !meta.is_file() {
         return Err(Error::new(
             ErrorCode::InvalidManifest,
@@ -232,13 +239,22 @@ pub fn copy_file_limited(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> 
 }
 
 pub fn copy_tree_limited(src: &Path, dst: &Path, max_bytes: u64, max_files: u64) -> Result<u64> {
+    // payload 根本身必须是真实目录，避免把复制带出 staging/安装目录。
+    let root_meta = fs::symlink_metadata(src)?;
+    if root_meta.file_type().is_symlink() {
+        return Err(Error::new(
+            ErrorCode::InvalidManifest,
+            "materialize",
+            format!("payload root must not be a symbolic link: {}", src.display()),
+        ));
+    }
     let mut state = CopyState {
         bytes: 0,
         files: 0,
         max_bytes,
         max_files,
     };
-    copy_tree_inner(src, dst, &mut state)?;
+    copy_tree_inner(src, dst, src, &mut state)?;
     Ok(state.bytes)
 }
 
@@ -249,14 +265,33 @@ struct CopyState {
     max_files: u64,
 }
 
-fn copy_tree_inner(src: &Path, dst: &Path, state: &mut CopyState) -> Result<()> {
+fn copy_tree_inner(src: &Path, dst: &Path, root: &Path, state: &mut CopyState) -> Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "materialize",
-            format!("symbolic link is not allowed: {}", src.display()),
-        ));
+        if !crate::links::PAYLOAD_SYMLINKS_ALLOWED {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "materialize",
+                format!("symbolic link is not allowed: {}", src.display()),
+            ));
+        }
+        let relative = src.strip_prefix(root).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "materialize",
+                "failed to strip payload root",
+            )
+        })?;
+        state.files += 1;
+        if state.files > state.max_files {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "limits",
+                format!("payload exceeds {} files", state.max_files),
+            ));
+        }
+        crate::links::copy_symlink(src, dst, relative, "materialize")?;
+        return Ok(());
     }
     if meta.is_dir() {
         fs::create_dir_all(dst)?;
@@ -264,7 +299,7 @@ fn copy_tree_inner(src: &Path, dst: &Path, state: &mut CopyState) -> Result<()> 
         let mut entries: Vec<_> = fs::read_dir(src)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            copy_tree_inner(&entry.path(), &dst.join(entry.file_name()), state)?;
+            copy_tree_inner(&entry.path(), &dst.join(entry.file_name()), root, state)?;
         }
         return Ok(());
     }
@@ -437,5 +472,27 @@ mod tests {
             read_regular_limited(&path, 16).unwrap_err().code,
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_preserves_safe_links_and_rejects_escaping_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("app"), b"binary").unwrap();
+        std::os::unix::fs::symlink("app", src.join("app-link")).unwrap();
+        let dst = root.path().join("dst");
+        copy_tree_limited(&src, &dst, 1024, 10).unwrap();
+        assert!(fs::symlink_metadata(dst.join("app-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(dst.join("app-link")).unwrap(), b"binary");
+
+        let bad = root.path().join("bad");
+        fs::create_dir_all(&bad).unwrap();
+        std::os::unix::fs::symlink("../../escape", bad.join("link")).unwrap();
+        assert!(copy_tree_limited(&bad, &root.path().join("bad-out"), 1024, 10).is_err());
     }
 }

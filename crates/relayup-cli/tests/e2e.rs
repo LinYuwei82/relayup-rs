@@ -117,6 +117,51 @@ impl Fixture {
         ]));
     }
 
+    /// 发布一个包含安全相对符号链接的目录树（macOS .app framework 场景）。
+    #[cfg(unix)]
+    fn publish_with_link(&self, version: &str, build: u64) {
+        let payload = self.feed.join("payload");
+        if payload.exists() {
+            fs::remove_dir_all(&payload).unwrap();
+        }
+        fs::create_dir_all(&payload).unwrap();
+        copy_app(&demo_app(), &payload.join("demo-app"));
+        fs::write(payload.join("version.txt"), format!("{version}\n")).unwrap();
+        std::os::unix::fs::symlink("demo-app", payload.join("demo-app-link")).unwrap();
+        let tree_hash = sha256_tree(&payload).unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "product": "demo",
+            "version": version,
+            "build": build,
+            "channel": "stable",
+            "rollout": 100,
+            "key_id": "test-key",
+            "signature_url": "manifest.sig",
+            "release_notes": format!("demo {version}"),
+            "artifact": {
+                "url": "payload",
+                "size": 0,
+                "sha256": tree_hash,
+                "install_mode": "tree"
+            }
+        });
+        fs::write(
+            self.feed.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        run_ok(Command::new(relayup()).args([
+            "sign",
+            "--key",
+            self.root.join("keys/release.secret").to_str().unwrap(),
+            "--input",
+            self.feed.join("manifest.json").to_str().unwrap(),
+            "--output",
+            self.feed.join("manifest.sig").to_str().unwrap(),
+        ]));
+    }
+
     fn publish_file(&self, version: &str, build: u64) {
         let payload = self.feed.join("demo-app");
         copy_app(&demo_app(), &payload);
@@ -847,6 +892,34 @@ fn archive_feed_update_commits() {
     let journal = fixture.journal();
     assert_eq!(journal.state, JournalState::Committed);
     assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+#[cfg(unix)]
+#[test]
+fn tree_payload_preserves_safe_relative_symlinks() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish_with_link("2.0.0", 2);
+
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.journal().state, JournalState::Committed);
+    let link = fixture.install.join("demo-app-link");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "safe relative symlink must be preserved"
+    );
+    assert_eq!(
+        fs::read(&link).unwrap(),
+        fs::read(fixture.install.join("demo-app")).unwrap()
+    );
 }
 
 #[test]
