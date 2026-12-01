@@ -377,15 +377,15 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.1 当前验证基线（macOS）
 
 - `cargo build --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --all --check` 全通过。
-- `cargo test --workspace`：59 个 core 单元测试、13 个 HTTP 集成测试、16 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处 failpoint 崩溃恢复、真实进程终止恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝）、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 93 个全部通过（2026-12-01 本机实跑）。新增覆盖包括 HTTP 增量失败路径（补丁 404、坏补丁、超过 `StageLimits`、读超时、mirror 回退）、`fsutil::same_volume` 判定、被真实 `SIGKILL` 终止后的恢复、`minimum_os` 拒绝、product 维度状态迁移、流式 `create_file`/`apply_file`、helper 优雅停止与服务模式配置传递。
+- `cargo test --workspace`：71 个 core 单元测试、15 个 HTTP 集成测试、19 个 CLI e2e（commit、健康失败回滚、首次安装失败保留现场、超时回滚、两处 failpoint 崩溃恢复、真实进程终止恢复、archive、纯 delta、helper、boot 恢复、事件顺序、同一 feed 换 work root 重跑、更新器启动即失败的诊断、绝对 URL 全链路、非 localhost http 拒绝、安全相对符号链接、大 build 号全链路、旧签名清单重放拒绝）、3 个 FFI 测试、2 个 `relayup-service` 单元测试、2 个 `tree_hash_vectors` 向量测试，共 112 个全部通过（2026-12-01 本机实跑，HEAD `1ea6207`）。新增覆盖包括 HTTP 增量失败路径（补丁 404、坏补丁、超过 `StageLimits`、读超时、mirror 回退）、`fsutil::same_volume` 判定、被真实 `SIGKILL` 终止后的恢复、`minimum_os` 拒绝、product 维度状态迁移、流式 `create_file`/`apply_file`、helper 优雅停止与服务模式配置传递。
 - **CI 内 HTTPS 覆盖边界**：绝对 URL 的 e2e 只使用 `http://127.0.0.1`，不做封闭的 HTTPS 端到端。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根，测试自签证书需要测试 CA 注入或测试专用开关，已决定不采纳，避免污染生产路径。绝对 `https://` 由 provider 的 resolver 单测与 8.4 的公网 `dl.xiaotu.online` 真机链路覆盖；CI 全绿不代表封闭 HTTPS 端到端已覆盖。
 - macOS 发布签名（真机，2026-12-01）：六个 release 二进制用 `Developer ID Application: Yuwei Lin (BMCUC4B6XX)` 加 hardened runtime 与 timestamp 签名，`codesign --verify --strict` 全部通过；DMG 签名后提交 `notarytool`，返回 `Accepted`（submission id 记录在本地验证输出），`stapler staple` + `validate` 通过，`spctl --assess --type open --context context:primary-signature` 返回 `accepted source=Notarized Developer ID`。裸 CLI 二进制用 `spctl --type execute` 会得到 "does not seem to be an app"（CLI 不走 app 评估），因此以 `codesign` 验证为准；tar.gz 内二进制与 DMG 内容同哈希，已随 DMG 公证。
 
 ### 8.2 Windows 真机验证基线
 
 - 机器：i5-12600K，Windows 11 专业版 build 26300，`stable-x86_64-pc-windows-msvc`，SSH 会话为已提权管理员令牌。
-- `cargo test --workspace`：真机基线为 59 个 core 单元测试、12 个 HTTP 集成测试、17 个 CLI e2e、3 个 FFI 测试、2 个 `relayup-service` 单元测试，共 93 个全部通过。Windows 相比 macOS 多出核心平台测试（SID 解析、named pipe 拒绝不支持协议、`start_id` 等）与 1 个独占句柄 e2e，HTTP 少 1 项（仅 Unix 的 executable 位断言）。
-- 当前 12600K 真机为 **59 core + 12 HTTP + 17 e2e + 3 FFI + 2 service = 93 项全部通过**（2026-12-01 实跑）；此前 `f3ba659` 的 CI 基线为 83 项。Windows 比 macOS 多的 core 用例来自 SID 解析、named pipe、Windows `start_id` 等平台测试；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行；e2e 多 1 项是 Windows 专属的文件占用测试。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
+- `cargo test --workspace`：真机基线为 68 个 core 单元测试、14 个 HTTP 集成测试、19 个 CLI e2e、3 个 FFI 测试、2 个 `relayup-service` 单元测试、2 个 `tree_hash_vectors` 向量测试，共 108 个全部通过（2026-12-01 实跑，HEAD `1ea6207`）。Windows 的 core 比 macOS/Linux 少 3 项：Windows 有 SID 解析、named pipe、Authenticode、`start_id` 等平台用例，但 Unix 专属用例（Unix socket、SIGKILL、权限位、符号链接、非 UTF-8 文件名等）更多，净少 3；HTTP 少 1 项（`http_file_payload_is_marked_executable` 仅 Unix）；e2e 两侧均 19（Windows 专属独占句柄与 named pipe 两项，对 Unix 专属符号链接与 Unix socket helper 两项）。
+- 当前 12600K 真机为 **68 core + 14 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量 = 108 项全部通过**（2026-12-01 实跑，HEAD `1ea6207`）；此前 `f3ba659` 的 CI 基线为 83 项。Windows 的 core 比 macOS/Linux 净少 3 项（Windows 平台用例与 Unix 专属用例抵消后）；HTTP 少 1 项是因为 `http_file_payload_is_marked_executable` 只在 Unix 运行；e2e 两侧同为 19。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行与总数写入 Step Summary，后续以该输出为准。
 - 崩溃恢复第 3–5 条（真机）：`real_process_termination_between_renames_recovers` 用 `RELAYUP_HOLD_FAILPOINT` 暂停 updater 后以 `TerminateProcess` 真实终止，`recover` 后 journal 为 `rolled_back`、版本回到 1.0.0、事务目录可删除；`locked_install_entity_fails_and_recovers_without_corruption` 用不共享写的 `CreateFileW` 独占 install 实体，update 返回 `FileLocked`、旧版保持完整，关闭句柄后 `recover` + 重试到达 `committed` 2.0.0；`fsutil::same_volume` 用 `dwVolumeSerialNumber` 判定，`swap` 在 `Applying` 之前断言同卷。
 - 失败诊断回归：`failed_detached_updater_is_recorded_in_the_journal_and_the_wait_error` 用一个启动即退出的替身更新器（demo app 拒绝 `apply` 参数，clap 退出码 2），断言 journal 记录 `exit_code == 2` 与含 "unexpected argument" 的 stderr 尾部，且 `--wait` 报错同时带出退出码和 stderr，而不是只报 timeout。
 - 事务隔离回归：`update_in_a_new_work_root_does_not_hit_a_stale_transaction_mirror` 在已提交的 install root 上换新 work root 重跑同一 feed，断言 journal 达到 `committed`、`revision > 0`、安装版本 2.0.0；修复前该场景会读到上一次的终态镜像并卡在 `prepared`。
@@ -408,7 +408,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 ### 8.3 Linux 真机验证基线
 
 - 机器：Debian 13（x86_64），`lin@192.168.50.130`；rustup stable 工具链（`~/.cargo/bin/cargo`），仓库克隆在 `~/relayup-rs-verify`，target 为 `~/.relayup-rs-target`。
-- `cargo test --workspace`：Debian 13 真机为 **92 项全部通过**（58 core + 13 HTTP + 16 e2e + 3 FFI + 2 service，2026-12-01 实跑）；此前 `f3ba659` 基线为 79 项。新增覆盖包括 HTTP 增量失败路径、`fsutil::same_volume`（`st_dev`）与 `SIGKILL` 真实终止后的恢复。
+- `cargo test --workspace`：Debian 13 真机为 **112 项全部通过**（71 core + 15 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，2026-12-01 实跑，HEAD `1ea6207`）；此前 `f3ba659` 基线为 79 项。新增覆盖包括 HTTP 增量失败路径、`fsutil::same_volume`（`st_dev`）与 `SIGKILL` 真实终止后的恢复。
 - 完整 CLI 链路（真机）：check → 下载 → 替换 → 健康握手 → `committed`；`--health-mode failure` 触发自动回滚并到达 `rolled_back`，安装实体恢复旧版。
 - helper（真机）：Unix socket + `SO_PEERCRED` 客户端校验生效，`relayup update --helper-socket` 经 helper 完成事务。
 - 说明：helper 由当前 SSH 会话启动，Linux 侧未做 systemd 托管（不在范围）；会话结束进程即退出。

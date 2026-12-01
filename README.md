@@ -171,12 +171,12 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 93 项全绿（59 core + 13 HTTP + 16 e2e + 3 FFI + 2 service）；HTTP 增量失败路径（404 / 坏补丁 / 超限 / 超时 / mirror 回退）、真实进程终止恢复与同卷断言的单测已覆盖；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 93 项全绿（59 core + 12 HTTP + 17 e2e + 3 FFI + 2 service，12600K 真机）；`TerminateProcess` 真实终止与独占句柄文件占用（`CreateFileW` 不共享）恢复实测；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 92 项全绿（58 core + 13 HTTP + 16 e2e + 3 FFI + 2 service，Debian 13 真机）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑；`SIGKILL` 真实终止恢复与同卷断言单测通过 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 112 项全绿（71 core + 15 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）；HTTP 增量失败路径（404 / 坏补丁 / 超限 / 超时 / mirror 回退）、真实进程终止恢复与同卷断言的单测已覆盖；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 108 项全绿（68 core + 14 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，12600K 真机）；`TerminateProcess` 真实终止与独占句柄文件占用（`CreateFileW` 不共享）恢复实测；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 112 项全绿（71 core + 15 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，Debian 13 真机）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑；`SIGKILL` 真实终止恢复与同卷断言单测通过 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时 3 次重试；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
-**测试计数来源：** CI 的 `Summarize test counts` step 把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；修改测试后以当次 CI 汇总为准，不再手工猜计数。
+**测试计数口径与时点：** 上表数字为 `cargo test --workspace` 各 test binary `test result:` 的通过数累加（含 0 项的 doc-tests），统计于 2026-12-01、HEAD `1ea6207`，三台真机（macOS 本机、Debian 13、12600K）实跑。macOS 与 Linux 均为 112；Windows 为 108，差异为 core 少 3（Windows 有 SID/named pipe/Authenticode 等平台用例，但 Unix 专属用例更多，净少 3）、HTTP 少 1（`http_file_payload_is_marked_executable` 仅 Unix），e2e 两侧均 19（Unix 专属 2 项、Windows 专属 2 项相互抵消）。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；测试增删后以当次 CI 汇总为准，并同步更新本表与 `docs/design.md`。
 
 **CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
 
