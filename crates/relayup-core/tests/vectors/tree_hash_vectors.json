@@ -262,6 +262,39 @@
       "expected": {
         "cpp": "e8f8fba6ee3d4f3b87dbcb440af65640ed2ef7b8cb1400d0b1ea49d83dab85ed"
       }
+    },
+    {
+      "name": "utf8_byte_order_vs_utf16",
+      "description": "同一目录同时含非 BMP emoji 与 U+E000/U+F900：UTF-16 code unit 序把 emoji 排在私用区之前，UTF-8 字节序相反；旧 Windows 实现必然失败",
+      "platforms": [
+        "unix",
+        "windows"
+      ],
+      "entries": [
+        {
+          "type": "file",
+          "path": "a.txt",
+          "content_b64": "YQ=="
+        },
+        {
+          "type": "file",
+          "path": "x-.txt",
+          "content_b64": "cHJpdmF0ZQ=="
+        },
+        {
+          "type": "file",
+          "path": "x-豈.txt",
+          "content_b64": "Y29tcGF0"
+        },
+        {
+          "type": "file",
+          "path": "x-😀.txt",
+          "content_b64": "ZW1vamk="
+        }
+      ],
+      "expected": {
+        "cpp": "969804d5a9cc10256abe13d3da0be2c5ccb5b3fd595187c198ebbeed4cd478e3"
+      }
     }
   ]
 }
