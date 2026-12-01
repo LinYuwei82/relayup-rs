@@ -132,7 +132,7 @@ WORK2="$ROOT/work2"
 
 ### 关于目录树模式
 
-`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。当前 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
+`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。当前 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。树中允许安全相对符号链接（目标非空、相对、无反斜杠且不逃逸树根），链接以 `L` 项计入哈希；没有链接时哈希与旧版一致，Windows 仍拒绝全部链接。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
 
 ### Windows 快速上手
 
@@ -196,7 +196,7 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 - `HelperConfig` 属主默认强制：Unix 要求 uid 0，Windows 要求 SYSTEM / Administrators / 当前提权用户；开发测试可用 `relayup-helper serve --allow-insecure-config-owner` 显式绕过（启动时打印警告）。Unix 仍拒绝 group/other 可写文件。已在 12600K 真机验证：Administrators 属主完成真实更新并 `committed`，当前用户属主被接受，`BUILTIN\Users` 属主被 `PermissionDenied` 拒绝，测试开关可启动并打印警告。
 - Unix 的 `HelperConfig` 必须显式配置 `allowed_uid`（Windows 对应 `allowed_account`），否则启动校验失败。
 - `minimum_os` 已参与 check：按数字点分组件比较当前系统版本（macOS `kern.osproductversion`、Linux `VERSION_ID`/内核版本、Windows `RtlGetVersion`），不满足时返回不可用；当前系统版本无法读取时按不满足处理。非数字后缀会被忽略。
-- 设备身份与防降级状态按 product 分桶：`update-state.json` 的 `products` 下每个 product 各自保存 `device_id` 与 `highest_build`；旧格式加载时迁移到当前 product。`highest_build` 仍只在更新真正判定为 available 后写入。
+- 设备身份与防降级状态按 product 分桶：`update-state.json` 的 `products` 下每个 product 各自保存 `device_id` 与 `highest_build`；旧格式加载时迁移到当前 product。`highest_build` 仍只在更新真正判定为 available 后写入。真正提交成功的 build 另存 `applied-build.json`，prepared 阶段据此拒绝重放旧签名清单的降级安装，状态损坏或跨 product 时 fail closed。
 - HTTP provider 的 `tree` 载荷必须打包成 archive；未打包目录只有 `FileProvider` 支持，HTTP 会返回 `Unsupported`。
 - Windows 若把 updater 放进“退出即杀”的 Job Object，需要 `CREATE_BREAKAWAY_FROM_JOB` 或不共用 Job，否则可能中途被杀。
 - Windows 的 `process::start_id` 使用 `GetProcessTimes` 的进程创建时间，PID 复用防护在三个平台都有实际值。

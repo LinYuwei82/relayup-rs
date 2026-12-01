@@ -78,7 +78,7 @@ blobs/000002.bin
 
 ## 4. 客户端如何确定“当前这棵树”
 
-用现有的确定性树哈希 `sha256_tree`：按相对路径字节序，目录写 `D\0<path>\0`，文件写 `F\0<path>\0<size>\0<sha256>\0`，符号链接直接拒绝。
+用现有的确定性树哈希 `sha256_tree`：按相对路径字节序，目录写 `D\0<path>\0`，文件写 `F\0<path>\0<size>\0<sha256>\0`，安全相对符号链接写 `L\0<path>\0link:<target>\0`（无链接时与旧哈希一致）。注意：本实验的 `scan` 仍拒绝符号链接，只有主线的 staging 复制/归档/物化支持安全链接。
 
 客户端流程：
 
@@ -94,7 +94,7 @@ blobs/000002.bin
 
 1. 校验 `delta.json` 的 schema/format、路径安全、条目上限、每文件哈希格式。
 2. 计算当前树哈希；必须等于 `base_tree_sha256`，否则返回 `InvalidPatch` 并提示全量。
-3. 把当前树复制到 staging（`copy_tree_limited`，拒绝符号链接）。
+3. 把当前树复制到 staging（`copy_tree_limited`；payload 根拒绝链接，安全相对链接原样保留）。
 4. 先处理删除（目录深的先删），再建新增目录，最后写新增/修改文件。
 5. 修改文件：读 staging 里的当前文件作为 base，应用 RLDP2；新增文件：直接写全文件。
 6. 每个文件写出前校验 `target_size` 与 `target_sha256`；Unix 上恢复文件权限位。

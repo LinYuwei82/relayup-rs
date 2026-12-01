@@ -135,7 +135,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 
 - 算法：Ed25519（`ed25519-dalek`）。
 - 签名对象：**清单文件的完整原始字节**，不做 JSON 规范化；签完不得再改一个空格或换行。
-- 签名编码：base64（64 字节签名）。签名文件建议一行，读取时 trim 前后空白，上限 8 KiB。
+- 签名编码：base64（64 字节签名）。签名文件建议一行，读取时 trim 前后空白，上限 64 KiB（与 C++ relayup 的 `kMaxSignatureBytes` 一致）。本地清单与签名入口不得是符号链接。
 - 公钥：32 字节，base64；私钥文件为 32 字节 seed 的 base64（`<out>.secret`），权限在 Unix 上设为 0600。
 - `key_id`：默认 `SHA-256(32 字节公钥)` 的前 32 个十六进制字符，也可用可读别名。
 - 可信公钥规格：`id=base64`、`base64`，`!id=base64` 表示已吊销。重复 `id` 直接拒绝。
@@ -147,7 +147,7 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 
 ### 3.3 校验顺序（fail closed）
 
-1. 清单字节大小上限（8 MiB）、JSON 可解析、`schema == 1`。
+1. 清单字节大小上限（8 MiB）、JSON 嵌套深度上限（64 层）、JSON 可解析、`schema == 1`；HTTP 响应体超限同样在解析前拒绝。
 2. 字段校验：product 非空、version 非空、build、rollout 0–100、sha256 64 位小写 hex、artifact url 为安全相对路径（HTTP provider 另允许绝对 `https://` 与 localhost / 127.0.0.1 的 `http://`，见 3.1）。
 3. 验签（原始字节 + 签名 + key_id）。
 4. product / 版本 / 防降级 / 渠道 / 灰度 / 架构过滤。
@@ -163,8 +163,11 @@ tree 模式对 payload 目录做确定性哈希：
 按相对路径字节序排序；
 目录： "D\0<relative-path>\0"
 文件： "F\0<relative-path>\0<size>\0<sha256-hex>\0"
-根目录本身不参与；符号链接、设备文件直接拒绝。
+链接： "L\0<relative-path>\0link:<target>\0"
+根目录本身不参与；设备文件直接拒绝。
 ```
+
+`install_mode: "tree"` 允许安全相对符号链接（macOS `.app` 的 `Versions/Current` 等）：目标必须非空、相对、不含反斜杠，且相对于链接所在目录解析后不逃逸树根；Windows 上仍拒绝所有链接。没有链接时哈希与旧版逐字节一致。
 
 相对路径统一使用 `/` 分隔。feed payload、staging payload、事务 `new/`、安装目录四处使用同一函数，哈希一致才允许换入或提交。
 
@@ -192,6 +195,7 @@ SHA256("relayup-rs/update-id/v1"
 journal 只描述已签名更新和恢复状态，**不保存** `install_root`、staging/backup 路径或启动参数；这些来自可信 `ApplyPolicy`。因此篡改 journal 路径不能扩大写权限。
 
 - **状态文件**：`<work_root>/update-state.json` 的 `products` 下按 product 分别保存 `device_id` 与 `highest_build`；旧格式（顶层 `device_id`/`highest_build`）加载时迁移到当前 product。设备身份、rollout 分桶和防降级记忆因此按 product 隔离；换 work root 仍会重新生成 device_id 并重置该 work root 下的记忆。`highest_build` 只在更新真正判定为 available 后写入。
+- **已提交 build**：同目录 `applied-build.json` 只记录**成功提交**的 `product`/`build`/`version`/`update_id`，与 `highest_build`（见过的最高版本）分开。事务进入 prepared 时若目标 build 低于该值返回 `DowngradeRejected`；文件损坏或属于其他 product 时 fail closed。恢复旧事务时保留最高 build，不会回退。
 
 ### 4.2 状态
 
@@ -299,7 +303,7 @@ Windows 的额外约束：
 1. **单元测试**（`relayup-core`）
    - 清单解析/字段校验/`archive` 拒绝/不安全 URL 拒绝。
    - Ed25519 签名往返、篡改拒绝、key id 选择、吊销、重复 id。
-   - 目录树哈希确定性、符号链接拒绝。
+   - 目录树哈希确定性、安全相对符号链接保留、越界链接拒绝。
    - `update_id` 派生、journal 序列化/原子写、版本比较、防降级、灰度分桶。
 2. **集成测试**（temp 目录）
    - staging 复制 + 哈希复核。
