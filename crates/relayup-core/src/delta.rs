@@ -779,6 +779,24 @@ mod tests {
     }
 
     #[test]
+    fn file_apply_writes_a_chinese_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let base: Vec<u8> = (0..4096u32).flat_map(|value| value.to_le_bytes()).collect();
+        let mut target = base.clone();
+        target[64..68].copy_from_slice(b"rust");
+        target.extend_from_slice(b"tail");
+        let patch = create(&base, &target).unwrap();
+
+        let base_path = directory.path().join("base.bin");
+        let patch_path = directory.path().join("patch.rldp2");
+        let output_path = directory.path().join("中文目录").join("目标文件.bin");
+        fs::write(&base_path, &base).unwrap();
+        fs::write(&patch_path, &patch).unwrap();
+        apply_file(&base_path, &patch_path, &output_path, 1 << 20).unwrap();
+        assert_eq!(fs::read(&output_path).unwrap(), target);
+    }
+
+    #[test]
     fn file_create_handles_disjoint_data() {
         let directory = tempfile::tempdir().unwrap();
         let base = vec![0u8; 128 * 1024];

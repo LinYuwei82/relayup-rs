@@ -683,6 +683,44 @@ mod tests {
     }
 
     #[test]
+    fn roundtrip_with_chinese_paths_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let target = dir.path().join("target");
+        let package = dir.path().join("package");
+        let out = dir.path().join("out");
+
+        let original = vec![7u8; 128 * 1024];
+        let mut updated = original.clone();
+        updated[4096..8192].fill(9);
+        updated.extend_from_slice(b"tail");
+        write(&base, "中文目录/待更新.txt", &original);
+        write(&base, "要删除的文件.txt", b"delete me");
+        write(&base, "保留.txt", b"keep");
+        write(&target, "中文目录/待更新.txt", &updated);
+        write(&target, "保留.txt", b"keep");
+        write(&target, "新增目录/新增文件.txt", b"added");
+
+        let built = build(&base, &target, &package).unwrap();
+        assert!(built.patched_files >= 1);
+        assert!(built.deleted_files >= 1);
+        let applied = apply(&base, &package, &out).unwrap();
+        assert_eq!(applied.patched_files, 1);
+        assert!(applied.files_deleted >= 1);
+        assert_eq!(
+            fs::read(out.join("中文目录").join("待更新.txt")).unwrap(),
+            updated
+        );
+        assert!(!out.join("要删除的文件.txt").exists());
+        assert_eq!(
+            fs::read(out.join("新增目录").join("新增文件.txt")).unwrap(),
+            b"added"
+        );
+        assert_eq!(sha256_tree(&out).unwrap(), built.target_tree_sha256);
+        assert_eq!(sha256_tree(&out).unwrap(), sha256_tree(&target).unwrap());
+    }
+
+    #[test]
     fn rejects_a_broken_delta_chain() {
         let dir = fixture();
         let base = dir.path().join("base");

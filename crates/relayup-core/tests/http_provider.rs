@@ -251,6 +251,44 @@ fn http_feed_checks_and_stages_a_file() {
     assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
 }
 
+#[test]
+fn http_artifact_url_with_chinese_path() {
+    let payload = b"chinese url payload".to_vec();
+    let feed = Arc::new(build_feed_with(
+        &payload,
+        json!({ "url": "中文目录/载荷.bin" }),
+        json!({}),
+    ));
+    let route = Arc::clone(&feed);
+    let server = TestServer::start(Arc::new(move |_index, path, _range| match path {
+        "/feed/manifest.json" => Response {
+            status: 200,
+            declared_len: None,
+            body: route.manifest.clone(),
+        },
+        "/feed/manifest.sig" => Response {
+            status: 200,
+            declared_len: None,
+            body: route.signature.clone(),
+        },
+        "/feed/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/%E8%BD%BD%E8%8D%B7.bin" => Response {
+            status: 200,
+            declared_len: None,
+            body: route.payload.clone(),
+        },
+        _ => Response {
+            status: 404,
+            declared_len: None,
+            body: b"not found".to_vec(),
+        },
+    }));
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+}
+
 #[cfg(unix)]
 #[test]
 fn http_file_payload_is_marked_executable() {
