@@ -10,9 +10,9 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Response {
     status: u16,
@@ -182,6 +182,25 @@ fn manager_with(provider: HttpProvider, feed: &Feed) -> (UpdateManager, tempfile
     (manager, work)
 }
 
+fn has_file_named(root: &std::path::Path, name: &str) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|value| value.to_str()) == Some(name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn delta_base_and_target() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let base: Vec<u8> = (0..8192u32).flat_map(|value| value.to_le_bytes()).collect();
     let mut target = base.clone();
@@ -346,6 +365,190 @@ fn http_download_resumes_with_range() {
         payload_hits.load(Ordering::SeqCst) >= 2,
         "expected a range retry"
     );
+}
+
+#[test]
+fn http_5xx_retries_then_fails_with_http_status() {
+    let payload = b"retry payload".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let stamps = Arc::new(Mutex::new(Vec::new()));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let counter = Arc::clone(&attempts);
+    let times = Arc::clone(&stamps);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            times.lock().unwrap().push(Instant::now());
+            return Response {
+                status: 500,
+                declared_len: None,
+                body: b"boom".to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(error.code, ErrorCode::HttpStatus);
+    assert!(error.message.contains("HTTP 500"), "{}", error.message);
+
+    let times = stamps.lock().unwrap();
+    assert_eq!(times.len(), 3);
+    let first_gap = times[1].duration_since(times[0]);
+    let second_gap = times[2].duration_since(times[1]);
+    eprintln!("5xx gaps: {first_gap:?}, {second_gap:?}");
+    assert!(
+        first_gap >= Duration::from_millis(90),
+        "first gap {first_gap:?}"
+    );
+    assert!(
+        second_gap >= Duration::from_millis(180),
+        "second gap {second_gap:?}"
+    );
+    assert!(
+        first_gap < Duration::from_secs(1),
+        "first gap {first_gap:?}"
+    );
+    assert!(
+        second_gap < Duration::from_secs(1),
+        "second gap {second_gap:?}"
+    );
+}
+
+#[test]
+fn http_429_is_not_retried() {
+    let payload = b"rate limited".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let counter = Arc::clone(&attempts);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            return Response {
+                status: 429,
+                declared_len: None,
+                body: b"slow down".to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(error.code, ErrorCode::HttpStatus);
+    assert!(error.message.contains("HTTP 429"), "{}", error.message);
+}
+
+#[test]
+fn http_recovers_after_transient_5xx() {
+    let payload = b"recover payload".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let source = Arc::clone(&feed);
+    let counter = Arc::clone(&hits);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            let hit = counter.fetch_add(1, Ordering::SeqCst);
+            if hit < 2 {
+                return Response {
+                    status: 503,
+                    declared_len: None,
+                    body: b"busy".to_vec(),
+                };
+            }
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: source.payload.clone(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+
+    let started = Instant::now();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+    eprintln!("recovered after {elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(290), "elapsed {elapsed:?}");
+}
+
+#[test]
+fn http_truncated_body_is_retried_but_never_staged() {
+    let payload: Vec<u8> = (0..8192u32).map(|value| (value % 251) as u8).collect();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let source = Arc::clone(&feed);
+    let counter = Arc::clone(&hits);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let half = source.payload.len() / 2;
+            return Response {
+                status: 200,
+                declared_len: Some(source.payload.len()),
+                body: source.payload[..half].to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(error.code, ErrorCode::Network);
+    assert!(
+        !has_file_named(work.path(), "payload.bin"),
+        "a truncated body must never be staged as the final payload"
+    );
+}
+
+#[test]
+fn http_short_body_is_rejected_as_a_hash_mismatch() {
+    let payload: Vec<u8> = (0..4096u32).map(|value| value as u8).collect();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let source = Arc::clone(&feed);
+    let counter = Arc::clone(&hits);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let half = source.payload.len() / 2;
+            return Response {
+                status: 200,
+                declared_len: Some(half),
+                body: source.payload[..half].to_vec(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(error.code, ErrorCode::HashMismatch);
+    assert!(!has_file_named(work.path(), "payload.bin"));
+    assert!(!has_file_named(work.path(), "payload.bin.part"));
 }
 
 #[test]
