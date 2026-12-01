@@ -34,7 +34,9 @@ pub fn is_lower_sha256_hex(value: &str) -> bool {
 /// Deterministic directory tree hash shared by feed payload, staging, transaction
 /// `new` and the installed tree.
 ///
-/// C++ `sha256_tree` is the single source of truth. The byte stream is:
+/// The canonical definition is `docs/tree-hash-protocol.md`; C++ `sha256_tree`
+/// and this function must produce byte-identical input for SHA-256. The byte
+/// stream is:
 ///
 /// ```text
 /// "updater-tree-v1\n"

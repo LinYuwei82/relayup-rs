@@ -167,13 +167,13 @@ tree 模式对 payload 目录做确定性哈希：
 目录不参与；设备文件直接拒绝。
 ```
 
-C++ `sha256_tree` 是唯一真值，Rust 必须产生**逐字节相同**的记录序列（不照搬代码结构）。哈希层按字节处理路径：非法 UTF-8 文件名按原始字节参与，其他层仍可保留 UTF-8 严格校验。
+完整定义见 [`tree-hash-protocol.md`](tree-hash-protocol.md)（`updater-tree-v1` 的唯一权威出处），C++ `sha256_tree` 与 Rust `hash::sha256_tree` 都按它实现。要点：C++ 与 Rust 必须产生**逐字节相同**的记录序列（不照搬代码结构）；排序按相对路径的 **UTF-8 字节**（unsigned）比较，不用 Windows 的 UTF-16 顺序，非 BMP 字符也按 UTF-8 排；哈希层按字节处理路径，非法 UTF-8 文件名按原始字节参与，其他层仍可保留 UTF-8 严格校验。
 
 `install_mode: "tree"` 允许安全相对符号链接（macOS `.app` 的 `Versions/Current` 等）：目标必须非空、相对、不含反斜杠，且相对于链接所在目录解析后不逃逸树根；Windows 上仍拒绝所有链接。
 
 相对路径使用 `/` 分隔：Windows 的实际路径分隔符归一为 `/`；POSIX 文件名里的字面 `\` 保留，不做改写。feed payload、staging payload、事务 `new/`、安装目录四处使用同一函数，哈希一致才允许换入或提交。
 
-跨实现共享向量：`crates/relayup-core/tests/vectors/tree_hash_vectors.json` 以 `expected.cpp` 为唯一真值，Rust 测试逐字节比对；覆盖相对链接、多级目录、空目录、大小写、特殊字符、反斜杠文件名与非法 UTF-8。
+跨实现共享向量：`crates/relayup-core/tests/vectors/tree_hash_vectors.json` 以 `expected.cpp` 为唯一真值，Rust 测试逐字节比对；覆盖相对链接、多级目录、空目录、大小写、特殊字符、反斜杠文件名、非法 UTF-8、Windows 非 ASCII 与 UTF-8/UTF-16 排序差异。
 
 ---
 
