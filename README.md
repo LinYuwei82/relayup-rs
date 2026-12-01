@@ -225,7 +225,7 @@ docs/design.md        设计、状态机、安全边界与验证基线
 ## CI 与发布
 
 - CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试，以及 Dependency audit job 运行 `cargo audit`（RustSec Advisory DB）。
-- Release（`.github/workflows/release.yml`）：push `v*` tag 只做三平台**构建 + 测试**并上传 Actions artifacts，**不创建 Release**；对外发布必须在 Actions 里手动 `workflow_dispatch` 并输入已构建成功的 tag（例如 `v0.3.5`），publish job 下载该 tag 构建 run 的产物、校验文件齐全、合并 `SHA256SUMS.txt` 后再创建 GitHub Release，不重复编译。构建阶段每个平台先跑 `cargo test --workspace --release`；macOS 产物再用 Developer ID 签名、生成 DMG、公证、staple 并用 `spctl` 校验（裸 CLI 二进制用 `codesign --verify` 验证，Gatekeeper 只对 DMG 做 app 评估）；发行说明取自 `docs/release-notes/<tag>.md`。macOS 发布需要在仓库配置以下 secrets：`APPLE_CERTIFICATE_P12_BASE64`（Developer ID Application 证书 .p12 的 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_KEYCHAIN_PASSWORD`（CI 临时 keychain 密码）、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_SPECIFIC_PASSWORD`。Windows Authenticode 签名未接入（无代码签名证书）。与 C++ 版的差异：C++ 手动发布还会同步 Gitee Release，relayup-rs 目前没有 Gitee job，需另行手动发布。
+- Release（`.github/workflows/release.yml`）：push `v*` tag 只做三平台**构建 + 测试**并上传 Actions artifacts，**不创建 Release**；对外发布必须在 Actions 里手动 `workflow_dispatch` 并输入已构建成功的 tag（例如 `v0.3.5`），publish job 下载该 tag 构建 run 的产物、校验文件齐全、合并 `SHA256SUMS.txt` 后再创建 GitHub Release，不重复编译。构建阶段每个平台先跑 `cargo test --workspace --release`；macOS 产物再用 Developer ID 签名、生成 DMG、公证、staple 并用 `spctl` 校验（裸 CLI 二进制用 `codesign --verify` 验证，Gatekeeper 只对 DMG 做 app 评估）；发行说明取自 `docs/release-notes/<tag>.md`。macOS 发布需要在仓库配置以下 secrets：`APPLE_CERTIFICATE_P12_BASE64`（Developer ID Application 证书 .p12 的 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_KEYCHAIN_PASSWORD`（CI 临时 keychain 密码）、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_SPECIFIC_PASSWORD`。Windows Authenticode 签名未接入（无代码签名证书）。发布完成后 publish job 会 dispatch 独立的 `.github/workflows/gitee-mirror.yml`，把全部 Release 资产与发行说明异步同步到 Gitee；镜像失败不影响 GitHub 发布结果，可手动重跑并支持文件级断点续传。镜像需要仓库 secret `GITEE_TOKEN`；可选仓库变量 `GITEE_REPO` 覆盖默认地址 `lin-yuwei168/relayup-rs`。
 - 首个正式版本为 `v0.1.0`：
 
 ```bash
@@ -233,7 +233,7 @@ git tag -a v0.1.0 -m "relayup-rs v0.1.0"
 git push github v0.1.0
 ```
 
-Gitee 不运行 GitHub Actions：`v0.1.0` 已通过 Gitee API 创建 Release 并上传同样的三个压缩包与 `SHA256SUMS.txt`；后续版本仍需在 Gitee 单独发布（API 或页面手动均可），发行说明复用 `docs/release-notes/<tag>.md`。
+Gitee 不运行 GitHub Actions：`v0.1.0` 曾通过 Gitee API 手动创建 Release。现在 GitHub 发布后由 `gitee-mirror.yml` 自动同步同一批资产与发行说明到 Gitee（`docs/release-notes/<tag>.md` 作为正文）；重跑幂等，同名且大小一致的附件会跳过，大小不一致的残留会删除重传。
 
 ## 许可证
 

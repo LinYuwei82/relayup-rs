@@ -172,7 +172,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: read
+      # 发布成功后 dispatch 独立的 Gitee 镜像工作流（workflow_dispatch 需要 write）。
+      actions: write
 
     steps:
       - uses: actions/checkout@v4
@@ -225,3 +226,16 @@ jobs:
           body_path: docs/release-notes/${{ inputs.tag }}.md
           files: dist/*
           fail_on_unmatched_files: true
+
+      - name: Trigger Gitee mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Gitee 上传吞吐有稳定低上限，放在发布关键路径上会让 GitHub 发布被拖慢
+          # 甚至变红。这里只 dispatch 独立的 gitee-mirror 工作流异步执行；
+          # dispatch 失败只告警，Gitee 侧可手动重跑。
+          if ! gh workflow run gitee-mirror.yml -f tag="$TAG"; then
+            echo "::warning::未能自动触发 Gitee 镜像；请手动运行 gitee-mirror 工作流并传入 tag=${TAG}"
+          fi

@@ -1,0 +1,182 @@
+name: Gitee Mirror
+
+# Gitee 上传吞吐有稳定低上限（实测 10 MiB 约 17–38 KiB/s，GitHub 为 5–9.5 MiB/s），
+# 因此从发布关键路径上拆出来独立执行：
+#   - 由 release.yml 的 publish job 在 GitHub 发布完成后自动 dispatch；
+#   - 也可手动 dispatch 并传入已有的 tag 单独重试；
+#   - 失败只影响本工作流，不会让 GitHub 发布变红。
+# 注意：GITHUB_TOKEN 创建的 release 不会触发 on: release，所以这里用 workflow_dispatch。
+#
+# relayup-rs 的 Release 资产（全部位于 GitHub Release，原样镜像）：
+#   relayup-rs-<tag>-linux-x86_64.tar.gz
+#   relayup-rs-<tag>-macos-arm64.tar.gz
+#   relayup-rs-<tag>-macos-arm64.dmg
+#   relayup-rs-<tag>-windows-x86_64.zip
+#   SHA256SUMS.txt
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已发布到 GitHub 的版本 tag（例如 v0.1.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# 同一个 tag 不并发镜像，避免两次重跑同时上传同名附件。
+concurrency:
+  group: gitee-mirror-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: mirror (gitee)
+    runs-on: ubuntu-latest
+    env:
+      HAS_GITEE_TOKEN: ${{ secrets.GITEE_TOKEN != '' }}
+
+    steps:
+      - name: Require Gitee token
+        if: env.HAS_GITEE_TOKEN != 'true'
+        run: |
+          echo "::error::镜像到 Gitee 需要配置 GITEE_TOKEN"
+          exit 1
+
+      - name: Download published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "$TAG" --dir dist --clobber
+          ls -lh dist
+
+      - name: Sync Gitee release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'lin-yuwei168/relayup-rs' }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          # 本 job 未 checkout 仓库，必须显式给出 GitHub 仓库，否则 gh 推断失败，
+          # 发行说明会退化为占位正文。
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5/repos/${GITEE_REPO}"
+
+          # 该 job 未 checkout 仓库，直接用 REST API 读取发行说明，避免 gh 的
+          # 仓库推断问题；读取失败时 python 会报错而不是悄悄退回占位正文。
+          body=$(curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GH_REPO}/releases/tags/${TAG}" \
+            | python3 -c 'import sys,json;print(json.load(sys.stdin).get("body") or "")')
+          [ -n "$body" ] || body="自动化发布：${TAG}"
+          echo "release body length: ${#body}"
+
+          # 先尝试创建；已存在时改用按标签查询。
+          created=$(curl -sS --max-time 60 --retry 3 --retry-delay 5 -X POST "$api/releases" \
+            --data-urlencode "access_token=${GITEE_TOKEN}" \
+            --data-urlencode "tag_name=${TAG}" \
+            --data-urlencode "name=${TAG}" \
+            --data-urlencode "target_commitish=${TAG}" \
+            --data-urlencode "prerelease=false" \
+            --data-urlencode "body=${body}")
+          rid=$(printf '%s' "$created" | python3 -c 'import sys,json;print(json.loads(sys.stdin.read(),strict=False).get("id",""))')
+          if [ -z "$rid" ]; then
+            rid=$(curl -sS --max-time 60 --retry 3 --retry-delay 5 "$api/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" \
+              | python3 -c 'import sys,json;print(json.loads(sys.stdin.read(),strict=False).get("id",""))')
+          fi
+          if [ -z "$rid" ]; then
+            echo "::error::无法创建或获取 Gitee 发行版 ${TAG}"
+            exit 1
+          fi
+          echo "Gitee release id=${rid}"
+
+          # 重跑时发行版已存在，上面的创建请求不会生效；显式更新名称与正文，
+          # 保证 Gitee 发行说明与 GitHub 一致且重跑幂等。
+          update_code=$(curl -sS --max-time 60 --retry 3 --retry-delay 5 -o "${RUNNER_TEMP}/release-update.json" -w '%{http_code}' \
+            -X PATCH "$api/releases/${rid}" \
+            --data-urlencode "access_token=${GITEE_TOKEN}" \
+            --data-urlencode "tag_name=${TAG}" \
+            --data-urlencode "name=${TAG}" \
+            --data-urlencode "body=${body}")
+          echo "release update -> HTTP ${update_code}"
+          if [ "${update_code}" != "200" ]; then
+            cat "${RUNNER_TEMP}/release-update.json"
+            exit 1
+          fi
+
+          # 一次性取回已有附件清单。Gitee 的 attach_files 没有单文件分片/断点续传
+          # 协议，这里做文件级续传：同名且大小一致的资产直接跳过，大小不一致的
+          # 视为上次残留并删除重传；失败重跑只补缺失资产，不再全量重传。
+          curl -sS --max-time 60 --retry 3 --retry-delay 5 \
+            "$api/releases/${rid}/attach_files?access_token=${GITEE_TOKEN}&per_page=100" \
+            -o "${RUNNER_TEMP}/existing.json"
+
+          failed=0
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            name=$(basename "$f")
+            bytes=$(wc -c < "$f")
+
+            state=$(python3 -c '
+          import json, sys
+          name, size = sys.argv[1], int(sys.argv[2])
+          try:
+              data = json.loads(open(sys.argv[3], encoding="utf-8").read(), strict=False)
+          except Exception:
+              data = []
+          if not isinstance(data, list):
+              data = []
+          entries = [a for a in data if a.get("name") == name]
+          known = [str(a.get("size")) for a in entries if a.get("size") is not None]
+          if not entries:
+              print("missing")
+          elif not known or str(size) in known:
+              print("complete")
+          else:
+              print("stale " + " ".join(str(a["id"]) for a in entries if a.get("id") is not None))
+          ' "$name" "$bytes" "${RUNNER_TEMP}/existing.json")
+
+            case "$state" in
+              complete)
+                echo "skip ${name}: Gitee 已有同名同大小附件（${bytes} bytes）"
+                continue
+                ;;
+              stale*)
+                for aid in ${state#stale }; do
+                  curl -sS --max-time 60 --retry 3 --retry-delay 5 -o /dev/null -X DELETE \
+                    "$api/releases/${rid}/attach_files/${aid}?access_token=${GITEE_TOKEN}"
+                done
+                ;;
+            esac
+
+            echo "uploading ${name} (${bytes} bytes)"
+            # Gitee 偶发接受连接后长时间零进度；speed-limit/speed-time 让这类
+            # 假死上传在 60 秒内失败并重试。max-time 必须远大于实测传输时间：
+            # 10 MiB 在 17 KiB/s 下限下已需约 600 秒，600 秒会把正常慢传误杀，
+            # 每次重试又从零开始，导致大资产永远传不完。
+            start_ms=$(date +%s%3N)
+            code=$(curl -sS --connect-timeout 20 --max-time 3600 \
+              --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 \
+              -o "${RUNNER_TEMP}/upload.json" -w '%{http_code}' \
+              -X POST "$api/releases/${rid}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" -F "file=@${f}")
+            end_ms=$(date +%s%3N)
+            echo "upload-timing endpoint=gitee file=${name} bytes=${bytes} start_ms=${start_ms} end_ms=${end_ms} duration_ms=$((end_ms - start_ms)) http=${code}"
+            if [ "${code}" != "201" ]; then
+              echo "::error::Gitee 上传失败：${name} (HTTP ${code})"
+              cat "${RUNNER_TEMP}/upload.json" || true
+              failed=$((failed + 1))
+            fi
+          done
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::${failed} 个资产未能上传到 Gitee；重新运行本工作流会跳过已完成的资产继续补传"
+            exit 1
+          fi
+          echo "Gitee mirror complete: ${TAG}"
