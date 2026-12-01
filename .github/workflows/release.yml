@@ -1,15 +1,25 @@
 name: Release
 
 on:
+  # 推送 v* 标签只做构建 + 三平台测试 + 上传 Actions artifacts，不创建 Release。
+  # 对外发布必须手动 workflow_dispatch 并输入已构建成功的 tag；publish job 下载
+  # 该 tag 构建 run 的 artifacts，不重复编译。
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已由 tag 构建成功的版本 tag（例如 v0.3.5）'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     name: build (${{ matrix.target }})
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -32,6 +42,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
         run: cargo build --release --workspace
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --release 2>&1 | tee release-test-output.log
       - name: Import Developer ID certificate (macOS)
         if: matrix.target == 'macos-arm64'
         env:
@@ -151,24 +166,62 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  release:
-    name: publish GitHub release
-    needs: build
+  publish:
+    name: publish (manual)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Download artifacts from tag build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag_sha="$(git rev-list -n 1 "$TAG")"
+          run_id="$(gh api --paginate "repos/${GH_REPO}/actions/runs?event=push&per_page=100" \
+            --jq ".workflow_runs[] | select(.head_branch == \"$TAG\" and .head_sha == \"$tag_sha\" and .conclusion == \"success\") | .id" \
+            | head -1)"
+          if [ -z "$run_id" ]; then
+            echo "::error::找不到 ${TAG} 的成功构建 run；请先推送 tag 并等待 release build 通过"
+            exit 1
+          fi
+          mkdir -p dist
+          for artifact in linux-x86_64 macos-arm64 windows-x86_64; do
+            gh run download "$run_id" --name "$artifact" --dir dist
+          done
+          ls -lh dist
+
+      - name: Verify release assets
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test -f "dist/relayup-rs-${TAG}-linux-x86_64.tar.gz"
+          test -f "dist/relayup-rs-${TAG}-macos-arm64.tar.gz"
+          test -f "dist/relayup-rs-${TAG}-macos-arm64.dmg"
+          test -f "dist/relayup-rs-${TAG}-windows-x86_64.zip"
+          compgen -G "dist/SHA256SUMS-*.txt" >/dev/null
+
       - name: Combine checksums
         run: |
           cd dist
           cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
           rm -f SHA256SUMS-*.txt
           ls -l
+
       - uses: softprops/action-gh-release@v2
         with:
-          body_path: docs/release-notes/${{ github.ref_name }}.md
+          tag_name: ${{ inputs.tag }}
+          body_path: docs/release-notes/${{ inputs.tag }}.md
           files: dist/*
           fail_on_unmatched_files: true
