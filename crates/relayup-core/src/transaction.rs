@@ -10,6 +10,7 @@ use crate::manifest::{InstallMode, Manifest};
 use crate::policy::ApplyPolicy;
 use crate::process;
 use crate::signature::Keyring;
+use crate::state::{self, AppliedBuildState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,6 +32,11 @@ pub fn apply_journal(handoff_path: &Path, policy: &ApplyPolicy) -> Result<Journa
     let handoff = journal::read(handoff_path)?;
     let mut transaction = Transaction::open(handoff_path, handoff, policy)?;
     transaction.verify_binding()?;
+    // 交接 journal 的初始状态是 prepared；此时先做防降级检查，避免被重放
+    // 的历史签名清单把系统级安装降到旧版本。
+    if transaction.journal.state == JournalState::Prepared {
+        transaction.enforce_no_downgrade()?;
+    }
     if transaction.journal.state.is_terminal() {
         return Ok(transaction.journal);
     }
@@ -537,7 +543,63 @@ impl Transaction {
         Ok(())
     }
 
+    fn enforce_no_downgrade(&self) -> Result<()> {
+        let path = state::applied_build_path(&self.policy.work_root);
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let applied = state::read_applied_build(&path)?;
+        if applied.build == 0 {
+            return Ok(());
+        }
+        // 状态属于其他产品时 fail closed，避免共享 work_root 的跨产品降级。
+        if !applied.product.is_empty() && applied.product != self.journal.product {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "apply",
+                format!(
+                    "applied build state belongs to product {}, not {}",
+                    applied.product, self.journal.product
+                ),
+            ));
+        }
+        if self.journal.to_build < applied.build {
+            return Err(Error::new(
+                ErrorCode::DowngradeRejected,
+                "apply",
+                format!(
+                    "refusing downgrade: applied build {} is newer than target build {}",
+                    applied.build, self.journal.to_build
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 先持久化已提交 build，再写 committed：即使提交落盘失败，重试恢复也会
+    /// 重新写入，避免出现“安装成功但防降级状态缺失”的窗口。
+    fn record_applied_build(&self) -> Result<()> {
+        let path = state::applied_build_path(&self.policy.work_root);
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let mut applied = AppliedBuildState {
+            product: self.journal.product.clone(),
+            build: self.journal.to_build,
+            version: self.journal.to_version.clone(),
+            update_id: self.journal.update_id.clone(),
+        };
+        // 恢复旧事务时不得把状态回退到更低 build。
+        if let Ok(existing) = state::read_applied_build(&path) {
+            if existing.product == applied.product && existing.build > applied.build {
+                applied = existing;
+            }
+        }
+        state::write_applied_build(&path, &applied)
+    }
+
     fn commit(&mut self) -> Result<()> {
+        self.record_applied_build()?;
         self.transition(JournalState::Committed)?;
         if self.policy.keep_backups == 0 {
             let _ = fsutil::remove_any(&self.old_path);

@@ -7,7 +7,66 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE: &str = "update-state.json";
+/// 最近一次**成功提交**安装的 build，与 `update-state.json`（见过的最高 build）
+/// 分离：后者可能包含只检查到但未安装的版本，不能用来做更新器侧防降级。
+pub const APPLIED_BUILD_FILE: &str = "applied-build.json";
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AppliedBuildState {
+    #[serde(default)]
+    pub product: String,
+    #[serde(default)]
+    pub build: u64,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub update_id: String,
+}
+
+pub fn applied_build_path(work_root: &Path) -> PathBuf {
+    work_root.join(APPLIED_BUILD_FILE)
+}
+
+/// 读取已提交 build 状态。文件不存在返回全零（首次安装）；文件存在但损坏、
+/// 缺少 product/build 时 fail closed，避免被篡改的状态绕过防降级。
+pub fn read_applied_build(path: &Path) -> Result<AppliedBuildState> {
+    if path.as_os_str().is_empty() {
+        return Ok(AppliedBuildState::default());
+    }
+    let bytes = match read_limited(path, MAX_STATE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.code == ErrorCode::NotFound => {
+            return Ok(AppliedBuildState::default())
+        }
+        Err(error) => return Err(error),
+    };
+    let state: AppliedBuildState = serde_json::from_slice(&bytes).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidJournal,
+            "apply",
+            format!("applied build state is corrupt: {error}"),
+        )
+    })?;
+    if state.build == 0 || state.product.trim().is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "apply",
+            "applied build state is missing product/build",
+        ));
+    }
+    Ok(state)
+}
+
+pub fn write_applied_build(path: &Path, state: &AppliedBuildState) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
+        Error::new(ErrorCode::InvalidJournal, "apply", error.to_string())
+    })?;
+    write_atomic(path, &bytes)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProductState {
@@ -174,6 +233,36 @@ mod tests {
         assert_eq!(
             load_or_init(root.path(), "demo", None).unwrap_err().code,
             ErrorCode::InvalidState
+        );
+    }
+
+    #[test]
+    fn applied_build_state_roundtrip_and_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = applied_build_path(root.path());
+        // 文件缺失视为首次安装，不做降级判断。
+        assert_eq!(read_applied_build(&path).unwrap().build, 0);
+
+        // 大数 build 必须原样保留（与 C++ 64 位改造一致）。
+        let state = AppliedBuildState {
+            product: "demo".to_string(),
+            build: 202612011501,
+            version: "2.0.0".to_string(),
+            update_id: "u".to_string(),
+        };
+        write_applied_build(&path, &state).unwrap();
+        assert_eq!(read_applied_build(&path).unwrap(), state);
+
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(
+            read_applied_build(&path).unwrap_err().code,
+            ErrorCode::InvalidJournal
+        );
+
+        std::fs::write(&path, br#"{"product":"demo"}"#).unwrap();
+        assert_eq!(
+            read_applied_build(&path).unwrap_err().code,
+            ErrorCode::InvalidJournal
         );
     }
 

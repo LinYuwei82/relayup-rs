@@ -1,5 +1,6 @@
 use relayup_core::hash::{sha256_bytes, sha256_file, sha256_tree};
 use relayup_core::journal::{self, Journal, JournalState};
+use relayup_core::manifest::Manifest;
 use relayup_core::process;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1305,6 +1306,66 @@ fn serve_http(mut stream: TcpStream, routes: &HashMap<String, Vec<u8>>, hits: &M
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+/// 重放一份更旧但签名有效的清单，更新器必须在 prepared 阶段以
+/// DowngradeRejected 拒绝，不能把系统级安装降到旧版本。
+#[test]
+fn replaying_an_older_signed_manifest_is_rejected() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let first = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(
+        first.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(fixture.installed_version(), "2.0.0");
+    fixture.wait_for_relaunched_child();
+
+    let applied: Value = serde_json::from_slice(
+        &fs::read(fixture.work.join("applied-build.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(applied["build"].as_u64(), Some(2), "{applied}");
+
+    // 构造一份 1.0.0/build 1 的旧签名清单与交接 journal。
+    fixture.publish("1.0.0", 1);
+    let raw = fs::read(fixture.feed.join("manifest.json")).unwrap();
+    let signature = fs::read_to_string(fixture.feed.join("manifest.sig"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let manifest = Manifest::parse(&raw).unwrap();
+    manifest.validate().unwrap();
+    let journal = Journal::new(
+        "demo",
+        "2.0.0",
+        2,
+        "1.0.0",
+        1,
+        &manifest.artifact.sha256,
+        manifest.artifact.size,
+        manifest.artifact.install_mode,
+        &raw,
+        &signature,
+        "test-key",
+        "00112233445566778899aabbccddeeff",
+    );
+    let replay_journal = fixture.work.join("replay-journal.json");
+    journal::write(&journal, &replay_journal).unwrap();
+
+    let mut command = Command::new(relayup());
+    command
+        .arg("recover")
+        .args(["--journal", replay_journal.to_str().unwrap()]);
+    policy_args(&mut command, &fixture);
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "downgrade must be rejected");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "DowngradeRejected", "{error}");
+    assert_eq!(fixture.installed_version(), "2.0.0");
 }
 
 #[test]
