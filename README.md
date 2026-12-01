@@ -225,7 +225,8 @@ docs/design.md        设计、状态机、安全边界与验证基线
 ## CI 与发布
 
 - CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试，以及 Dependency audit job 运行 `cargo audit`（RustSec Advisory DB）。
-- Release（`.github/workflows/release.yml`）：push `v*` tag 只做三平台**构建 + 测试**并上传 Actions artifacts，**不创建 Release**；对外发布必须在 Actions 里手动 `workflow_dispatch` 并输入已构建成功的 tag（例如 `v0.3.5`），publish job 下载该 tag 构建 run 的产物、校验文件齐全、合并 `SHA256SUMS.txt` 后再创建 GitHub Release，不重复编译。构建阶段每个平台先跑 `cargo test --workspace --release`；macOS 产物再用 Developer ID 签名、生成 DMG、公证、staple 并用 `spctl` 校验（裸 CLI 二进制用 `codesign --verify` 验证，Gatekeeper 只对 DMG 做 app 评估）；发行说明取自 `docs/release-notes/<tag>.md`。macOS 发布需要在仓库配置以下 secrets：`APPLE_CERTIFICATE_P12_BASE64`（Developer ID Application 证书 .p12 的 base64）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_KEYCHAIN_PASSWORD`（CI 临时 keychain 密码）、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_SPECIFIC_PASSWORD`。Windows Authenticode 签名未接入（无代码签名证书）。发布完成后 publish job 会 dispatch 独立的 `.github/workflows/gitee-mirror.yml`，把全部 Release 资产与发行说明异步同步到 Gitee；镜像失败不影响 GitHub 发布结果，可手动重跑并支持文件级断点续传。镜像需要仓库 secret `GITEE_TOKEN`；可选仓库变量 `GITEE_REPO` 覆盖默认地址 `lin-yuwei168/relayup-rs`。
+- Release（`.github/workflows/release.yml`）：push `v*` tag 只做 **Linux/Windows 构建 + 测试**并上传 Actions artifacts，**不创建 Release**；对外发布必须在 Actions 里手动 `workflow_dispatch` 并输入已构建成功的 tag（例如 `v0.3.5`），publish job 下载该 tag 构建 run 的 Linux/Windows 产物、校验文件、合并 `SHA256SUMS.txt` 后再创建 GitHub Release，不重复编译。**macOS 不在 GitHub runner 上构建**：`macos-latest` 排队超过约 15 分钟会被 GitHub 自动 cancelled，会把整条发布链拖红；macOS 一律在本机用 `scripts/release-macos.sh` 构建、签名、公证，发布后再 `gh release upload` 补传（publish 已容忍 macOS 产物缺失）。发行说明取自 `docs/release-notes/<tag>.md`。Windows Authenticode 签名未接入（无代码签名证书）。发布完成后 publish job 会 dispatch 独立的 `.github/workflows/gitee-mirror.yml`，把 Release 资产与发行说明异步同步到 Gitee；镜像失败不影响 GitHub 发布结果，可手动重跑并支持文件级断点续传。镜像需要仓库 secret `GITEE_TOKEN`；可选仓库变量 `GITEE_REPO` 覆盖默认地址 `lin-yuwei168/relayup-rs`。
+
 - 首个正式版本为 `v0.1.0`：
 
 ```bash
@@ -234,6 +235,32 @@ git push github v0.1.0
 ```
 
 Gitee 不运行 GitHub Actions：`v0.1.0` 曾通过 Gitee API 手动创建 Release。现在 GitHub 发布后由 `gitee-mirror.yml` 自动同步同一批资产与发行说明到 Gitee（`docs/release-notes/<tag>.md` 作为正文）；重跑幂等，同名且大小一致的附件会跳过，大小不一致的残留会删除重传。
+
+### macOS 发布（本机构建）
+
+**约定：macOS 产物一律在本机构建、签名、公证，不放在 GitHub 的 macOS runner 上。** 原因是 GitHub 托管的 macOS runner 在高峰期排队超过约 15 分钟会被自动 cancelled，导致 tag 构建整条失败。
+
+GitHub 仓库不再需要 macOS 的 `APPLE_*` secrets。本机需要：登录钥匙串里有 `Developer ID Application` 证书、`xcrun notarytool` 可用，并设置三个环境变量：
+
+```bash
+export APPLE_ID=...
+export APPLE_TEAM_ID=...
+export APPLE_APP_SPECIFIC_PASSWORD='<Apple ID 的 app-specific password>'  # 不要写进仓库
+./scripts/release-macos.sh --version 0.3.5 --arch arm64
+```
+
+脚本依次执行：`cargo build --release --workspace --target aarch64-apple-darwin` → 对六个二进制 `codesign --options runtime --timestamp` → 打 `tar.gz` 与 DMG → 签 DMG → `xcrun notarytool submit --wait` → `stapler staple/validate` → `spctl` 校验 → 生成 `SHA256SUMS-macos-arm64.txt`。`--arch x86_64` 使用 `x86_64-apple-darwin`，产物名与 CI 口径一致（`relayup-rs-v<version>-macos-<arch>.tar.gz` / `.dmg`）。
+
+发布后补传：
+
+```bash
+gh release upload v0.3.5 \
+  dist/relayup-rs-v0.3.5-macos-arm64.tar.gz \
+  dist/relayup-rs-v0.3.5-macos-arm64.dmg \
+  dist/SHA256SUMS-macos-arm64.txt
+```
+
+随后把 macOS 的校验行并入 Release 的 `SHA256SUMS.txt`（`gh release download` → 追加 → `sort -k2` → `gh release upload --clobber`），再重跑 `gitee-mirror`，让 Gitee 拿到完整资产。脚本末尾会打印这两步的现成命令。
 
 ## 许可证
 

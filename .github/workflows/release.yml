@@ -1,9 +1,12 @@
 name: Release
 
 on:
-  # 推送 v* 标签只做构建 + 三平台测试 + 上传 Actions artifacts，不创建 Release。
+  # 推送 v* 标签只做 Linux/Windows 构建 + 测试并上传 Actions artifacts，不创建 Release。
+  # macOS 一律在本机构建、签名、公证（scripts/release-macos.sh），不放在 GitHub runner 上：
+  # macos-latest 排队超过约 15 分钟会被 GitHub 自动 cancelled，拖垮整条发布链。
   # 对外发布必须手动 workflow_dispatch 并输入已构建成功的 tag；publish job 下载
-  # 该 tag 构建 run 的 artifacts，不重复编译。
+  # 该 tag 构建 run 的 artifacts，不重复编译；macOS 产物缺失时 publish 仍继续，
+  # 事后用 `gh release upload` 补传。
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -34,12 +37,12 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             archive: tar.gz
-          - os: macos-latest
-            target: macos-arm64
-            archive: tar.gz
           - os: windows-latest
             target: windows-x86_64
             archive: zip
+          # macOS 不放在 GitHub runner 上构建：macos-latest 排队超过约 15 分钟
+          # 会被 GitHub 自动 cancelled。macOS 产物一律在本机用
+          # scripts/release-macos.sh 构建、签名、公证，再用 gh release upload 补传。
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -53,45 +56,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace --release 2>&1 | tee release-test-output.log
-      - name: Import Developer ID certificate (macOS)
-        if: matrix.target == 'macos-arm64'
-        env:
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]; then
-            echo "::error::APPLE_CERTIFICATE_P12_BASE64 is not configured"
-            exit 1
-          fi
-          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
-          security create-keychain -p "$APPLE_KEYCHAIN_PASSWORD" build.keychain
-          security set-keychain-settings -lut 21600 build.keychain
-          security unlock-keychain -p "$APPLE_KEYCHAIN_PASSWORD" build.keychain
-          security import "$RUNNER_TEMP/developer-id.p12" -k build.keychain \
-            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security list-keychains -d user -s build.keychain
-          security default-keychain -s build.keychain
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k "$APPLE_KEYCHAIN_PASSWORD" build.keychain
-          security find-identity -v -p codesigning
-      - name: Sign binaries (macOS)
-        if: matrix.target == 'macos-arm64'
-        run: |
-          set -euo pipefail
-          identity=$(security find-identity -v -p codesigning build.keychain \
-            | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n1)
-          if [ -z "$identity" ]; then
-            echo "::error::no Developer ID Application identity in the imported keychain"
-            exit 1
-          fi
-          for bin in relayup relayup-updater relayup-helper relayup-boot relayup-demo-app relayup-service; do
-            codesign --force --options runtime --timestamp --sign "$identity" "target/release/$bin"
-          done
-          for bin in relayup relayup-updater relayup-helper relayup-boot relayup-demo-app relayup-service; do
-            codesign --verify --strict --verbose=2 "target/release/$bin"
-          done
+      # macOS 的签名与公证已移出 CI，见 scripts/release-macos.sh。
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -103,9 +68,6 @@ jobs:
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           cp include/relayup.h "dist/$name/include/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
-          if [ "${{ matrix.target }}" = "macos-arm64" ]; then
-            hdiutil create -volname "$name" -srcfolder "dist/$name" -ov -format UDZO "dist/$name.dmg"
-          fi
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -116,40 +78,6 @@ jobs:
           Copy-Item README.md,LICENSE-MIT,LICENSE-APACHE "dist/$name/"
           Copy-Item include/relayup.h "dist/$name/include/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
-      - name: Notarize and staple (macOS)
-        if: matrix.target == 'macos-arm64'
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
-            echo "::error::APPLE_ID, APPLE_TEAM_ID and APPLE_APP_SPECIFIC_PASSWORD must be configured"
-            exit 1
-          fi
-          name="relayup-rs-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          dmg="dist/$name.dmg"
-          identity=$(security find-identity -v -p codesigning build.keychain \
-            | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n1)
-          codesign --force --timestamp --sign "$identity" "$dmg"
-          xcrun notarytool submit "$dmg" \
-            --apple-id "$APPLE_ID" \
-            --team-id "$APPLE_TEAM_ID" \
-            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-            --wait --output-format json | tee "$RUNNER_TEMP/notarize.json"
-          python3 - "$RUNNER_TEMP/notarize.json" <<'PY'
-          import json
-          import sys
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              result = json.load(handle)
-          print(f"notarization status: {result.get('status')}")
-          if result.get("status") != "Accepted":
-              sys.exit(1)
-          PY
-          xcrun stapler staple "$dmg"
-          xcrun stapler validate "$dmg"
-          spctl --assess --type open --context context:primary-signature -v "$dmg"
       - name: Checksums
         shell: bash
         run: |
@@ -203,9 +131,16 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          for artifact in linux-x86_64 macos-arm64 windows-x86_64; do
+          for artifact in linux-x86_64 windows-x86_64; do
             gh run download "$run_id" --name "$artifact" --dir dist
           done
+          # macOS 产物由本机构建，通常不在 tag 构建里；缺失时继续发布，
+          # 事后用 gh release upload 补传。
+          if gh run download "$run_id" --name macos-arm64 --dir dist 2>/dev/null; then
+            echo "macOS artifact found in tag build"
+          else
+            echo "::warning::macOS artifact missing; build locally with scripts/release-macos.sh and upload with gh release upload"
+          fi
           ls -lh dist
 
       - name: Verify release assets
@@ -214,10 +149,18 @@ jobs:
         run: |
           set -euo pipefail
           test -f "dist/relayup-rs-${TAG}-linux-x86_64.tar.gz"
-          test -f "dist/relayup-rs-${TAG}-macos-arm64.tar.gz"
-          test -f "dist/relayup-rs-${TAG}-macos-arm64.dmg"
           test -f "dist/relayup-rs-${TAG}-windows-x86_64.zip"
           compgen -G "dist/SHA256SUMS-*.txt" >/dev/null
+          macos_tar="dist/relayup-rs-${TAG}-macos-arm64.tar.gz"
+          macos_dmg="dist/relayup-rs-${TAG}-macos-arm64.dmg"
+          if [ -e "$macos_tar" ] || [ -e "$macos_dmg" ]; then
+            test -f "$macos_tar"
+            test -f "$macos_dmg"
+          else
+            echo "::warning::macOS assets absent; publish will continue. Build locally and upload later:"
+            echo "  scripts/release-macos.sh --version ${TAG#v} --arch arm64"
+            echo "  gh release upload ${TAG} ${macos_tar} ${macos_dmg} dist/SHA256SUMS-macos-arm64.txt"
+          fi
 
       - name: Combine checksums
         run: |
@@ -242,6 +185,9 @@ jobs:
           # Gitee 上传吞吐有稳定低上限，放在发布关键路径上会让 GitHub 发布被拖慢
           # 甚至变红。这里只 dispatch 独立的 gitee-mirror 工作流异步执行；
           # dispatch 失败只告警，Gitee 侧可手动重跑。
+          if ! ls dist/relayup-rs-*-macos-*.dmg >/dev/null 2>&1; then
+            echo "::warning::macOS assets are not in this release yet; after uploading them, re-run gitee-mirror for ${TAG}"
+          fi
           if ! gh workflow run gitee-mirror.yml -f tag="$TAG"; then
             echo "::warning::未能自动触发 Gitee 镜像；请手动运行 gitee-mirror 工作流并传入 tag=${TAG}"
           fi

@@ -403,7 +403,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 - Windows 服务托管（真机）：`relayup-service install --start` 后 `sc qc` 显示 `AUTO_START` 与 `LocalSystem`，`status` 返回 `running`；通过服务托管的 named pipe 完成真实更新，`state=committed`、`health_passed=true`，安装文件哈希与 feed 一致，活动会话中 demo app 的 marker 为 `9.9.9` / `99`。`taskkill /F` 强杀服务进程后系统日志出现 SCM 7031，约 5s 后以新 PID 恢复，并通过恢复后的服务再完成一次 3.0.0 更新（同样 committed）。`stop` 优雅退出（日志 `helper stopped` / `service stopped`），`uninstall` 后 `sc query` 返回 1060。服务停止通过唤醒 named pipe 实现，不依赖硬杀。
 - 仍需服务托管：无（已由 `relayup-service` 覆盖）。
 - 仍未实测：真实 CA 代码签名证书、真实 root 提权；服务模式在“无活动控制台会话”时的回滚路径只按代码约束设计，未在断开所有用户会话的机器上实测。
-- 不在范围内：Windows Authenticode 签名（无代码签名证书）、Linux systemd、zip、更新器自更新；树级增量仅保留实验模块，不接入更新路径。macOS 公证已接入发布流程。
+- 不在范围内：Windows Authenticode 签名（无代码签名证书）、Linux systemd、zip、更新器自更新；树级增量仅保留实验模块，不接入更新路径。macOS 签名/公证在本机 `scripts/release-macos.sh` 中完成，GitHub Actions 只构建 Linux/Windows（macOS runner 排队约 15 分钟会被自动 cancelled）。
 
 ### 8.3 Linux 真机验证基线
 
