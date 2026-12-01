@@ -2,7 +2,7 @@ pub mod file;
 pub mod http;
 
 use crate::error::{Error, ErrorCode, Result};
-use crate::fsutil::{read_limited, safe_join, MAX_SIGNATURE_BYTES};
+use crate::fsutil::{read_regular_limited, safe_join, MAX_SIGNATURE_BYTES};
 use crate::manifest::{Artifact, Manifest};
 use std::path::{Path, PathBuf};
 
@@ -77,7 +77,7 @@ pub fn resolve_signature(root: &Path, manifest: &Manifest) -> Result<String> {
             )
         })?;
     let path = safe_join(root, url)?;
-    let bytes = read_limited(&path, MAX_SIGNATURE_BYTES)?;
+    let bytes = read_regular_limited(&path, MAX_SIGNATURE_BYTES)?;
     let text = String::from_utf8(bytes).map_err(|error| {
         Error::new(
             ErrorCode::SignatureInvalid,

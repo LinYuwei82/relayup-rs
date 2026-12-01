@@ -102,7 +102,7 @@ impl HttpProvider {
         {
             if length > max_bytes {
                 return Err(Error::new(
-                    ErrorCode::Unsupported,
+                    ErrorCode::InvalidManifest,
                     "http",
                     format!("response is {length} bytes, limit is {max_bytes}"),
                 ));
@@ -119,7 +119,7 @@ impl HttpProvider {
         })?;
         if bytes.len() as u64 > max_bytes {
             return Err(Error::new(
-                ErrorCode::Unsupported,
+                ErrorCode::InvalidManifest,
                 "http",
                 format!("response exceeds {max_bytes} bytes"),
             ));

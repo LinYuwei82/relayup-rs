@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_SIGNATURE_BYTES: u64 = 8 * 1024;
+// 与 C++ relayup 的 kMaxSignatureBytes 对齐：detached 签名在验签前读取，
+// 需要上限但不是 8 KiB（密钥轮换/多签场景可能更大）。
+pub const MAX_SIGNATURE_BYTES: u64 = 64 * 1024;
 
 pub fn remove_any(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -42,6 +44,28 @@ pub fn read_limited(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// 读取必须在验签前处理的受信文件（更新清单、detached 签名）。
+/// 与 C++ relayup 的 FileSystemProvider 对齐：入口本身不能是符号链接，
+/// 且必须是普通文件，避免把读取带到 provider 根目录之外。
+pub fn read_regular_limited(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::new(
+            ErrorCode::InvalidManifest,
+            "read",
+            format!("{} must not be a symbolic link", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "read",
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    read_limited(path, max_bytes)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -389,5 +413,29 @@ mod tests {
     fn separate_filesystems_are_different_volumes() {
         let root = tempfile::tempdir().unwrap();
         assert!(!same_volume(root.path(), Path::new("/dev")).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_reader_rejects_symlink_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("real.json");
+        fs::write(&target, b"{}").unwrap();
+        let link = root.path().join("manifest.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = read_regular_limited(&link, MAX_MANIFEST_BYTES).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidManifest);
+        assert!(read_regular_limited(&target, MAX_MANIFEST_BYTES).is_ok());
+    }
+
+    #[test]
+    fn regular_reader_enforces_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("manifest.json");
+        fs::write(&path, vec![b'a'; 32]).unwrap();
+        assert_eq!(
+            read_regular_limited(&path, 16).unwrap_err().code,
+            ErrorCode::InvalidManifest
+        );
     }
 }

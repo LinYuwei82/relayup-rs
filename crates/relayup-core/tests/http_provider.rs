@@ -609,3 +609,56 @@ fn http_delta_failure_uses_the_artifact_mirror() {
         "expected the artifact mirror to be used"
     );
 }
+
+#[test]
+fn http_manifest_over_the_size_limit_is_rejected_before_parsing() {
+    let feed = Arc::new(build_feed(b"payload", json!({})));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let limit = relayup_core::fsutil::MAX_MANIFEST_BYTES;
+    let handler: Handler = Arc::new(move |index, path, range| match path {
+        // 声明一个超限长度即可，无需真的传输 8 MiB。
+        "/feed/manifest.json" => Response {
+            status: 200,
+            declared_len: Some((limit as usize) + 1),
+            body: Vec::new(),
+        },
+        _ => feed_route(index, path, range),
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidManifest);
+}
+
+#[test]
+fn http_manifest_with_deep_json_nesting_is_rejected() {
+    let feed = Arc::new(build_feed(b"payload", json!({})));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let mut deep = String::new();
+    for _ in 0..(relayup_core::manifest::MAX_JSON_DEPTH + 8) {
+        deep.push('[');
+    }
+    deep.push('0');
+    for _ in 0..(relayup_core::manifest::MAX_JSON_DEPTH + 8) {
+        deep.push(']');
+    }
+    let deep = deep.into_bytes();
+    let n = deep.len();
+    let handler: Handler = Arc::new(move |index, path, range| match path {
+        "/feed/manifest.json" => Response {
+            status: 200,
+            declared_len: Some(n),
+            body: deep.clone(),
+        },
+        _ => feed_route(index, path, range),
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidManifest);
+    assert!(
+        error.message.contains("nesting"),
+        "unexpected message: {}",
+        error.message
+    );
+}

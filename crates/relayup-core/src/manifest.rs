@@ -4,6 +4,9 @@ use crate::hash::is_lower_sha256_hex;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MANIFEST_SCHEMA: u32 = 1;
+/// 清单在验签前解析，必须限制 JSON 嵌套深度，避免深嵌套输入打爆递归栈。
+/// 与 C++ relayup mini_json 的 64 层上限一致。
+pub const MAX_JSON_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -108,6 +111,7 @@ where
 
 impl Manifest {
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        check_json_depth(raw, MAX_JSON_DEPTH)?;
         serde_json::from_slice(raw).map_err(|error| {
             Error::new(
                 ErrorCode::InvalidManifest,
@@ -282,6 +286,40 @@ impl Manifest {
     }
 }
 
+/// 统计 JSON 嵌套层级（忽略字符串内的括号），超过 `max_depth` 立即拒绝。
+/// 允许恰好 `max_depth` 层，与 C++ mini_json 的 `depth > 64` 判定一致。
+fn check_json_depth(raw: &[u8], max_depth: usize) -> Result<()> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in raw {
+        if in_string {
+            match byte {
+                b'\\' if !escaped => escaped = true,
+                b'"' if !escaped => in_string = false,
+                _ => escaped = false,
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(Error::new(
+                        ErrorCode::InvalidManifest,
+                        "manifest",
+                        format!("manifest JSON nesting exceeds {max_depth} levels"),
+                    ));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +383,38 @@ mod tests {
             manifest.validate().unwrap_err().code,
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[test]
+    fn rejects_deeply_nested_json() {
+        let build = |depth: usize| {
+            let mut text = String::new();
+            for _ in 0..depth {
+                text.push('[');
+            }
+            text.push('0');
+            for _ in 0..depth {
+                text.push(']');
+            }
+            text
+        };
+        // 恰好 64 层通过深度检查，失败原因只是顶层不是对象。
+        let at_limit = Manifest::parse(build(MAX_JSON_DEPTH).as_bytes()).unwrap_err();
+        assert!(!at_limit.message.contains("nesting"), "{}", at_limit.message);
+        let over = Manifest::parse(build(MAX_JSON_DEPTH + 1).as_bytes()).unwrap_err();
+        assert!(over.message.contains("nesting"), "{}", over.message);
+        // 32 层仍在限内。
+        let shallow = Manifest::parse(build(32).as_bytes()).unwrap_err();
+        assert!(!shallow.message.contains("nesting"), "{}", shallow.message);
+    }
+
+    #[test]
+    fn depth_scan_ignores_brackets_inside_strings() {
+        let mut text = String::from("\"");
+        for _ in 0..200 {
+            text.push('[');
+        }
+        text.push_str("\"");
+        assert!(check_json_depth(text.as_bytes(), MAX_JSON_DEPTH).is_ok());
     }
 }

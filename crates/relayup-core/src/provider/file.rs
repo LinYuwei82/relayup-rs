@@ -1,6 +1,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::{
-    copy_file_limited, copy_tree_limited, read_limited, remove_any, safe_join, MAX_MANIFEST_BYTES,
+    copy_file_limited, copy_tree_limited, read_regular_limited, remove_any, safe_join,
+    MAX_MANIFEST_BYTES,
 };
 use crate::hash::{sha256_file, sha256_tree};
 use crate::manifest::{Artifact, InstallMode, Manifest};
@@ -159,7 +160,7 @@ impl FileProvider {
 impl UpdateProvider for FileProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
         let path = self.root.join("manifest.json");
-        let raw = read_limited(&path, MAX_MANIFEST_BYTES)?;
+        let raw = read_regular_limited(&path, MAX_MANIFEST_BYTES)?;
         let manifest = Manifest::parse(&raw)?;
         manifest.validate()?;
         let signature = resolve_signature(&self.root, &manifest)?;
