@@ -1,9 +1,9 @@
 use crate::error::{Error, ErrorCode, Result};
-use crate::fsutil::path_to_slash;
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -33,6 +33,19 @@ pub fn is_lower_sha256_hex(value: &str) -> bool {
 
 /// Deterministic directory tree hash shared by feed payload, staging, transaction
 /// `new` and the installed tree.
+///
+/// C++ `sha256_tree` is the single source of truth. The byte stream is:
+///
+/// ```text
+/// "updater-tree-v1\n"
+/// for each file/symlink, sorted by raw relative path bytes:
+///   <relative-path>\0<sha256-hex>\n
+///   <relative-path>\0link:<target>\n
+/// ```
+///
+/// Directories are not recorded. Paths are handled as bytes, so non-UTF-8
+/// file names participate in the hash instead of failing; other layers may
+/// still keep their own UTF-8 validation.
 pub fn sha256_tree(root: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(root)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -44,50 +57,34 @@ pub fn sha256_tree(root: &Path) -> Result<String> {
     }
     let mut entries = Vec::new();
     collect(root, root, &mut entries)?;
-    entries.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
+    entries.sort_by(|left, right| left.relative.cmp(&right.relative));
 
     let mut hasher = Sha256::new();
+    hasher.update(b"updater-tree-v1\n");
     for entry in entries {
+        hasher.update(&entry.relative);
+        hasher.update([0]);
         match entry.kind {
-            EntryKind::Dir => {
-                hasher.update(b"D\0");
-                hasher.update(entry.path.as_bytes());
-                hasher.update([0]);
-            }
-            EntryKind::File => {
-                hasher.update(b"F\0");
-                hasher.update(entry.path.as_bytes());
-                hasher.update([0]);
-                hasher.update(entry.size.to_string().as_bytes());
-                hasher.update([0]);
-                hasher.update(entry.hash.as_bytes());
-                hasher.update([0]);
-            }
+            EntryKind::File(digest) => hasher.update(digest.as_bytes()),
             EntryKind::Link(target) => {
-                // 链接以 `L` 前缀单独成项，不影响无链接目录树的旧哈希。
-                hasher.update(b"L\0");
-                hasher.update(entry.path.as_bytes());
-                hasher.update([0]);
+                // "link:" 前缀与 64 位十六进制文件摘要不会冲突。
                 hasher.update(b"link:");
-                hasher.update(target.as_bytes());
-                hasher.update([0]);
+                hasher.update(&target);
             }
         }
+        hasher.update(b"\n");
     }
     Ok(hex::encode(hasher.finalize()))
 }
 
 struct Entry {
-    path: String,
+    relative: Vec<u8>,
     kind: EntryKind,
-    size: u64,
-    hash: String,
 }
 
 enum EntryKind {
-    Dir,
-    File,
-    Link(String),
+    File(String),
+    Link(Vec<u8>),
 }
 
 fn collect(root: &Path, current: &Path, entries: &mut Vec<Entry>) -> Result<()> {
@@ -99,10 +96,10 @@ fn collect(root: &Path, current: &Path, entries: &mut Vec<Entry>) -> Result<()> 
     children.sort();
     for child in children {
         let meta = fs::symlink_metadata(&child)?;
-        let relative =
-            path_to_slash(child.strip_prefix(root).map_err(|_| {
-                Error::new(ErrorCode::Internal, "hash", "failed to strip tree root")
-            })?)?;
+        let relative_path = child
+            .strip_prefix(root)
+            .map_err(|_| Error::new(ErrorCode::Internal, "hash", "failed to strip tree root"))?;
+        let relative = generic_bytes(relative_path);
         if meta.file_type().is_symlink() {
             if !crate::links::PAYLOAD_SYMLINKS_ALLOWED {
                 return Err(Error::new(
@@ -112,29 +109,18 @@ fn collect(root: &Path, current: &Path, entries: &mut Vec<Entry>) -> Result<()> 
                 ));
             }
             let target = fs::read_link(&child)?;
-            crate::links::validate_link_target(Path::new(&relative), &target, "hash")?;
+            crate::links::validate_link_target(relative_path, &target, "hash")?;
             entries.push(Entry {
-                path: relative,
-                kind: EntryKind::Link(path_to_slash(&target)?),
-                size: 0,
-                hash: String::new(),
+                relative,
+                kind: EntryKind::Link(generic_bytes(&target)),
             });
-            continue;
-        }
-        if meta.is_dir() {
-            entries.push(Entry {
-                path: relative,
-                kind: EntryKind::Dir,
-                size: 0,
-                hash: String::new(),
-            });
+        } else if meta.is_dir() {
+            // 目录不参与哈希，与 C++ 约定一致；但仍需递归。
             collect(root, &child, entries)?;
         } else if meta.is_file() {
             entries.push(Entry {
-                path: relative,
-                kind: EntryKind::File,
-                size: meta.len(),
-                hash: sha256_file(&child)?,
+                relative,
+                kind: EntryKind::File(sha256_file(&child)?),
             });
         } else {
             return Err(Error::new(
@@ -145,6 +131,41 @@ fn collect(root: &Path, current: &Path, entries: &mut Vec<Entry>) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Generic path bytes: `/`-separated, preserving `..`/`.` and all other bytes.
+/// On Unix this is the raw bytes (a literal `\` in a file name is preserved);
+/// on Windows separators are normalized to `/` and components encoded as UTF-8.
+fn generic_bytes(path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for component in path.components() {
+        let part: Vec<u8> = match component {
+            Component::Normal(part) => os_str_bytes(part),
+            Component::ParentDir => b"..".to_vec(),
+            Component::CurDir => b".".to_vec(),
+            Component::RootDir => Vec::new(),
+            Component::Prefix(prefix) => os_str_bytes(prefix.as_os_str()),
+        };
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn os_str_bytes(value: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn os_str_bytes(value: &OsStr) -> Vec<u8> {
+    value.to_string_lossy().into_owned().into_bytes()
 }
 
 /// Hash of a tree or a single file, depending on the install mode.
@@ -178,6 +199,15 @@ mod tests {
         assert_ne!(first, third);
     }
 
+    #[test]
+    fn empty_directories_do_not_change_the_hash() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("app"), b"binary").unwrap();
+        let without_dir = sha256_tree(root.path()).unwrap();
+        fs::create_dir(root.path().join("empty")).unwrap();
+        assert_eq!(without_dir, sha256_tree(root.path()).unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn safe_relative_links_are_hashed_and_escaping_links_rejected() {
@@ -190,6 +220,17 @@ mod tests {
 
         std::os::unix::fs::symlink("/etc/passwd", root.path().join("escape")).unwrap();
         assert!(sha256_tree(root.path()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_names_are_hashed_as_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let name = std::ffi::OsString::from_vec(b"bad-\xff.txt".to_vec());
+        fs::write(root.path().join(&name), b"x").unwrap();
+        let hash = sha256_tree(root.path()).expect("non-UTF-8 names must hash");
+        assert_eq!(hash.len(), 64);
     }
 
     #[test]

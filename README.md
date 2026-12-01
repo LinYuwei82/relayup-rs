@@ -132,7 +132,7 @@ WORK2="$ROOT/work2"
 
 ### 关于目录树模式
 
-`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。当前 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。树中允许安全相对符号链接（目标非空、相对、无反斜杠且不逃逸树根），链接以 `L` 项计入哈希；没有链接时哈希与旧版一致，Windows 仍拒绝全部链接。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
+`install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。当前 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。该哈希以 C++ relayup 为唯一真值，逐字节一致：`updater-tree-v1\n` 前缀、只记录文件/链接（目录不参与）、按原始相对路径字节排序，文件写 `rel\0<sha256hex>\n`，链接写 `rel\0link:target\n`；非法 UTF-8 文件名按原始字节参与。树中允许安全相对符号链接（目标非空、相对、无反斜杠且不逃逸树根），Windows 仍拒绝全部链接。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
 
 ### Windows 快速上手
 

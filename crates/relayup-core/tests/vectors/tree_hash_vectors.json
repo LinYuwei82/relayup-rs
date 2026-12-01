@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "C++ 与 Rust 目前使用不同的目录树哈希约定：C++ 以 updater-tree-v1 前缀、只记录文件/链接、按原始路径排序；Rust 使用 D/F/L 前缀、包含目录与文件大小、要求 UTF-8 并把反斜杠改写为斜杠。expected.cpp / expected.rust 分别由两套约定独立计算，不一致属于已知约定差异，不是漂移。",
+  "note": "C++ relayup 的 sha256_tree 是唯一真值。Rust 必须产生逐字节相同的记录序列：前缀 updater-tree-v1\\n，只记录文件/链接，按原始相对路径字节排序，文件写 rel\\0<sha256hex>\\n，链接写 rel\\0link:target\\n；目录不参与，非法 UTF-8 文件名按原始字节参与。expected.cpp 即该约定下的期望值。",
   "vectors": [
     {
       "name": "relative_symlink_basic",
@@ -21,8 +21,7 @@
         }
       ],
       "expected": {
-        "cpp": "c69ef18b94558e6c278737cc5a00311bc0330253b99904634ded1bbea84a2e45",
-        "rust": "c62a86a92171f0864d180ad173eb3c00ec2647cb37a74637a8c98ee312271585"
+        "cpp": "c69ef18b94558e6c278737cc5a00311bc0330253b99904634ded1bbea84a2e45"
       }
     },
     {
@@ -62,13 +61,12 @@
         }
       ],
       "expected": {
-        "cpp": "d2a9eac115f4d21e799ac78bbfbd5a176b40968be6bb1c4889a6fcb254419703",
-        "rust": "36c79e6c784ac34760be8fcf704c82ad9c684e0c6329ac6c172072cfb8dc4b6d"
+        "cpp": "d2a9eac115f4d21e799ac78bbfbd5a176b40968be6bb1c4889a6fcb254419703"
       }
     },
     {
       "name": "empty_dirs",
-      "description": "空目录参与 Rust 哈希、不参与 C++ 哈希",
+      "description": "空目录不参与哈希：含空目录与普通文件的树只剩文件记录",
       "platforms": [
         "unix",
         "windows"
@@ -93,8 +91,7 @@
         }
       ],
       "expected": {
-        "cpp": "5c4c62c6943760ffd9090cd1304aa5ef73b1ef87ca060607f60bcefd490b41fa",
-        "rust": "9d68f22c12dd6cea31dc1bcb68b123c144d8e8da5c6d4e222ff90a7e4b8d31a7"
+        "cpp": "5c4c62c6943760ffd9090cd1304aa5ef73b1ef87ca060607f60bcefd490b41fa"
       }
     },
     {
@@ -123,8 +120,7 @@
         }
       ],
       "expected": {
-        "cpp": "012b1e2df33c049a055eb22f5eb8c830a306fefc376ad447489b1d6f4bf5f6f6",
-        "rust": "be9d7d157db0e13ddaef26730845c0b4c7f756e72ab6c4c7f677370c4b1076d9"
+        "cpp": "012b1e2df33c049a055eb22f5eb8c830a306fefc376ad447489b1d6f4bf5f6f6"
       }
     },
     {
@@ -166,13 +162,12 @@
         }
       ],
       "expected": {
-        "cpp": "e2fad7d350044f7066f26c4235de567ad6610bfe28b4371a6ff4c5c097aab616",
-        "rust": "07ed64d3cac336c0abb8f4f3a7ece2224af946648a578b2987e84fc53ba07006"
+        "cpp": "e2fad7d350044f7066f26c4235de567ad6610bfe28b4371a6ff4c5c097aab616"
       }
     },
     {
       "name": "separator_backslash_name",
-      "description": "POSIX 文件名含反斜杠：Rust 会改写为 /，C++ 保留原字节",
+      "description": "POSIX 文件名含反斜杠与冒号：字面 \\ 按原字节保留，不归一为 /",
       "platforms": [
         "unix"
       ],
@@ -198,13 +193,12 @@
         }
       ],
       "expected": {
-        "cpp": "ea967b034b6ca122f37e92e1393d947d4dce5d6487ad5139087d1be2a8a8aeb7",
-        "rust": "6d8139e45f3fb1ff15695d7f0c4086eb8d438591d21675912f43ae1b6898e568"
+        "cpp": "ea967b034b6ca122f37e92e1393d947d4dce5d6487ad5139087d1be2a8a8aeb7"
       }
     },
     {
       "name": "invalid_utf8_name",
-      "description": "非法 UTF-8 文件名：Rust 拒绝，C++ 按原始字节哈希；macOS 文件系统拒绝创建，仅 Linux 可跑",
+      "description": "非法 UTF-8 文件名按原始字节参与哈希；macOS 文件系统拒绝创建，仅 Linux 可跑",
       "platforms": [
         "linux"
       ],
@@ -221,9 +215,7 @@
         }
       ],
       "expected": {
-        "cpp": "6306e41f98386bdd2aed67eb3255973f694dee7b6971cb8cb209fe0667c02319",
-        "rust": null,
-        "rust_error": "Unsupported"
+        "cpp": "6306e41f98386bdd2aed67eb3255973f694dee7b6971cb8cb209fe0667c02319"
       }
     }
   ]

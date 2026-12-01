@@ -1,5 +1,4 @@
 use base64::Engine;
-use relayup_core::error::ErrorCode;
 use relayup_core::hash::sha256_tree;
 use serde::Deserialize;
 use std::ffi::OsString;
@@ -41,14 +40,10 @@ struct Entry {
     target: Option<String>,
 }
 
+/// C++ `sha256_tree` 是唯一真值；Rust 必须逐字节一致。
 #[derive(Deserialize)]
 struct Expected {
-    #[serde(default)]
-    cpp: Option<String>,
-    #[serde(default)]
-    rust: Option<String>,
-    #[serde(default)]
-    rust_error: Option<String>,
+    cpp: String,
 }
 
 fn current_platforms() -> Vec<&'static str> {
@@ -98,17 +93,17 @@ fn materialize(root: &Path, entries: &[Entry]) {
             "dir" => fs::create_dir_all(&full).expect("create dir"),
             "file" => {
                 fs::create_dir_all(full.parent().unwrap()).expect("create parent");
-                fs::write(&full, decode(entry.content_b64.as_deref().expect("file content")))
-                    .expect("write file");
+                fs::write(
+                    &full,
+                    decode(entry.content_b64.as_deref().expect("file content")),
+                )
+                .expect("write file");
             }
             "symlink" => {
                 fs::create_dir_all(full.parent().unwrap()).expect("create parent");
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(
-                    entry.target.as_deref().expect("symlink target"),
-                    &full,
-                )
-                .expect("create symlink");
+                std::os::unix::fs::symlink(entry.target.as_deref().expect("symlink target"), &full)
+                    .expect("create symlink");
                 #[cfg(not(unix))]
                 panic!("symlink vectors must be limited to unix");
             }
@@ -130,7 +125,7 @@ fn count_entries(root: &Path) -> usize {
 }
 
 #[test]
-fn tree_hash_vectors_match_rust_convention() {
+fn tree_hash_vectors_match_cpp_convention() {
     let document: Document = serde_json::from_str(VECTORS).expect("parse vectors");
     assert_eq!(document.schema, 1, "vector schema must be 1");
 
@@ -145,12 +140,6 @@ fn tree_hash_vectors_match_rust_convention() {
         {
             continue;
         }
-        // 同时校验 C++ 期望值存在，保证文件仍可被 C++ 侧直接消费。
-        assert!(
-            vector.expected.cpp.is_some(),
-            "vector {} is missing expected.cpp",
-            vector.name
-        );
 
         let root = tempfile::tempdir().expect("tempdir");
         materialize(root.path(), &vector.entries);
@@ -162,53 +151,30 @@ fn tree_hash_vectors_match_rust_convention() {
             continue;
         }
 
-        let actual = sha256_tree(root.path());
-        match (&vector.expected.rust, actual) {
-            (Some(expected), Ok(actual)) => {
-                assert_eq!(&actual, expected, "vector {} hash mismatch", vector.name);
-            }
-            (None, Err(error)) => {
-                let expected = vector.expected.rust_error.as_deref().unwrap_or("Unsupported");
-                match expected {
-                    "Unsupported" => assert_eq!(
-                        error.code,
-                        ErrorCode::Unsupported,
-                        "vector {} error mismatch",
-                        vector.name
-                    ),
-                    other => panic!("vector {} expects unsupported code {other}", vector.name),
-                }
-            }
-            (Some(expected), Err(error)) => {
-                panic!(
-                    "vector {} expected {expected}, got error {:?}: {}",
-                    vector.name, error.code, error.message
-                );
-            }
-            (None, Ok(actual)) => {
-                panic!(
-                    "vector {} expected an error, got hash {actual}",
-                    vector.name
-                );
-            }
-        }
+        let actual = sha256_tree(root.path()).unwrap_or_else(|error| {
+            panic!(
+                "vector {} failed: {} ({})",
+                vector.name, error.message, vector.name
+            )
+        });
+        assert_eq!(
+            actual, vector.expected.cpp,
+            "vector {} must be byte-identical with C++",
+            vector.name
+        );
         ran += 1;
     }
     assert!(ran > 0, "no tree hash vector ran on this platform");
 }
 
 #[test]
-fn every_vector_records_both_conventions() {
+fn every_vector_has_cpp_expectation() {
     let document: Document = serde_json::from_str(VECTORS).expect("parse vectors");
     for vector in &document.vectors {
-        assert!(
-            vector.expected.cpp.is_some(),
-            "vector {} is missing expected.cpp",
-            vector.name
-        );
-        assert!(
-            vector.expected.rust.is_some() || vector.expected.rust_error.is_some(),
-            "vector {} is missing expected.rust/rust_error",
+        assert_eq!(
+            vector.expected.cpp.len(),
+            64,
+            "vector {} expected.cpp must be a sha256 hex",
             vector.name
         );
     }

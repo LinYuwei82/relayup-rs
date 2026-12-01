@@ -160,18 +160,20 @@ crates/relayup-ffi/   C ABI（cdylib + staticlib，仅 check）与 include/relay
 tree 模式对 payload 目录做确定性哈希：
 
 ```text
-按相对路径字节序排序；
-目录： "D\0<relative-path>\0"
-文件： "F\0<relative-path>\0<size>\0<sha256-hex>\0"
-链接： "L\0<relative-path>\0link:<target>\0"
-根目录本身不参与；设备文件直接拒绝。
+前缀 "updater-tree-v1\n"；
+按原始相对路径字节序排序；
+文件： "<relative-path>\0<sha256-hex>\n"
+链接： "<relative-path>\0link:<target>\n"
+目录不参与；设备文件直接拒绝。
 ```
 
-`install_mode: "tree"` 允许安全相对符号链接（macOS `.app` 的 `Versions/Current` 等）：目标必须非空、相对、不含反斜杠，且相对于链接所在目录解析后不逃逸树根；Windows 上仍拒绝所有链接。没有链接时哈希与旧版逐字节一致。
+C++ `sha256_tree` 是唯一真值，Rust 必须产生**逐字节相同**的记录序列（不照搬代码结构）。哈希层按字节处理路径：非法 UTF-8 文件名按原始字节参与，其他层仍可保留 UTF-8 严格校验。
 
-相对路径统一使用 `/` 分隔。feed payload、staging payload、事务 `new/`、安装目录四处使用同一函数，哈希一致才允许换入或提交。
+`install_mode: "tree"` 允许安全相对符号链接（macOS `.app` 的 `Versions/Current` 等）：目标必须非空、相对、不含反斜杠，且相对于链接所在目录解析后不逃逸树根；Windows 上仍拒绝所有链接。
 
-跨实现共享向量：`crates/relayup-core/tests/vectors/tree_hash_vectors.json` 同时记录 `expected.cpp` 与 `expected.rust`，覆盖相对链接、多级目录、空目录、大小写、特殊字符、反斜杠文件名与非法 UTF-8。**注意：C++ 与 Rust 当前的树哈希约定并不相同**——C++ 带 `updater-tree-v1` 前缀、只记录文件/链接、按原始路径排序；Rust 使用 `D/F/L` 记录且包含目录与文件大小、要求 UTF-8。同一目录树两侧哈希不同，本文件用于分别锁定两侧约定、防止单侧漂移，不代表两端可直接互换哈希。
+相对路径使用 `/` 分隔：Windows 的实际路径分隔符归一为 `/`；POSIX 文件名里的字面 `\` 保留，不做改写。feed payload、staging payload、事务 `new/`、安装目录四处使用同一函数，哈希一致才允许换入或提交。
+
+跨实现共享向量：`crates/relayup-core/tests/vectors/tree_hash_vectors.json` 以 `expected.cpp` 为唯一真值，Rust 测试逐字节比对；覆盖相对链接、多级目录、空目录、大小写、特殊字符、反斜杠文件名与非法 UTF-8。
 
 ---
 
