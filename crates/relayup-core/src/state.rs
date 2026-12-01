@@ -36,9 +36,7 @@ pub fn read_applied_build(path: &Path) -> Result<AppliedBuildState> {
     }
     let bytes = match read_limited(path, MAX_STATE_BYTES) {
         Ok(bytes) => bytes,
-        Err(error) if error.code == ErrorCode::NotFound => {
-            return Ok(AppliedBuildState::default())
-        }
+        Err(error) if error.code == ErrorCode::NotFound => return Ok(AppliedBuildState::default()),
         Err(error) => return Err(error),
     };
     let state: AppliedBuildState = serde_json::from_slice(&bytes).map_err(|error| {
@@ -62,9 +60,8 @@ pub fn write_applied_build(path: &Path, state: &AppliedBuildState) -> Result<()>
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
-        Error::new(ErrorCode::InvalidJournal, "apply", error.to_string())
-    })?;
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| Error::new(ErrorCode::InvalidJournal, "apply", error.to_string()))?;
     write_atomic(path, &bytes)
 }
 

@@ -400,7 +400,11 @@ mod tests {
         };
         // 恰好 64 层通过深度检查，失败原因只是顶层不是对象。
         let at_limit = Manifest::parse(build(MAX_JSON_DEPTH).as_bytes()).unwrap_err();
-        assert!(!at_limit.message.contains("nesting"), "{}", at_limit.message);
+        assert!(
+            !at_limit.message.contains("nesting"),
+            "{}",
+            at_limit.message
+        );
         let over = Manifest::parse(build(MAX_JSON_DEPTH + 1).as_bytes()).unwrap_err();
         assert!(over.message.contains("nesting"), "{}", over.message);
         // 32 层仍在限内。
@@ -414,7 +418,7 @@ mod tests {
         for _ in 0..200 {
             text.push('[');
         }
-        text.push_str("\"");
+        text.push('"');
         assert!(check_json_depth(text.as_bytes(), MAX_JSON_DEPTH).is_ok());
     }
 

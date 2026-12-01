@@ -75,16 +75,13 @@ fn unpack_tar<R: Read>(
                     format!("当前平台归档不允许符号链接: {}", relative.display()),
                 ));
             }
-            let link = entry
-                .link_name()
-                .map_err(archive_error)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::InvalidManifest,
-                        "archive",
-                        format!("符号链接缺少目标: {}", relative.display()),
-                    )
-                })?;
+            let link = entry.link_name().map_err(archive_error)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidManifest,
+                    "archive",
+                    format!("符号链接缺少目标: {}", relative.display()),
+                )
+            })?;
             files += 1;
             if files > max_files {
                 return Err(Error::new(
@@ -293,9 +290,7 @@ mod tests {
             link.set_size(0);
             link.set_mode(0o777);
             link.set_cksum();
-            builder
-                .append_link(&mut link, "link", "target")
-                .unwrap();
+            builder.append_link(&mut link, "link", "target").unwrap();
             builder.finish().unwrap();
         }
         fs::write(&archive, encoder.finish().unwrap()).unwrap();

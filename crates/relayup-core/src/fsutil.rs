@@ -245,7 +245,10 @@ pub fn copy_tree_limited(src: &Path, dst: &Path, max_bytes: u64, max_files: u64)
         return Err(Error::new(
             ErrorCode::InvalidManifest,
             "materialize",
-            format!("payload root must not be a symbolic link: {}", src.display()),
+            format!(
+                "payload root must not be a symbolic link: {}",
+                src.display()
+            ),
         ));
     }
     let mut state = CopyState {

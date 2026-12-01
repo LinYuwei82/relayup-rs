@@ -44,7 +44,11 @@ pub fn validate_link_target(link_relative: &Path, target: &Path, stage: &str) ->
         ));
     }
 
-    let resolved = resolve(link_relative.parent().unwrap_or_else(|| Path::new("")), target, stage)?;
+    let resolved = resolve(
+        link_relative.parent().unwrap_or_else(|| Path::new("")),
+        target,
+        stage,
+    )?;
     if resolved.is_empty() {
         return Err(invalid(stage, "符号链接目标为空"));
     }

@@ -1422,10 +1422,9 @@ fn replaying_an_older_signed_manifest_is_rejected() {
     assert_eq!(fixture.installed_version(), "2.0.0");
     fixture.wait_for_relaunched_child();
 
-    let applied: Value = serde_json::from_slice(
-        &fs::read(fixture.work.join("applied-build.json")).unwrap(),
-    )
-    .unwrap();
+    let applied: Value =
+        serde_json::from_slice(&fs::read(fixture.work.join("applied-build.json")).unwrap())
+            .unwrap();
     assert_eq!(applied["build"].as_u64(), Some(2), "{applied}");
 
     // 构造一份 1.0.0/build 1 的旧签名清单与交接 journal。
