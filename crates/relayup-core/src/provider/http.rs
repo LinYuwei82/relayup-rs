@@ -8,7 +8,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const MAX_ATTEMPTS: u32 = 3;
+const MAX_ATTEMPTS: u32 = 4;
+const RETRY_BASE_DELAY_MS: u64 = 500;
+const RETRY_MAX_DELAY_MS: u64 = 8_000;
+
+fn retry_delay(attempt: u32) -> Duration {
+    // C++: retry_delay * 2^min(attempt, 4)，其中 attempt 从 0 开始。
+    // 这里 attempt 是刚失败的 1 基次数，所以 shift = attempt - 1。
+    let shift = attempt.saturating_sub(1).min(4);
+    Duration::from_millis((RETRY_BASE_DELAY_MS << shift).min(RETRY_MAX_DELAY_MS))
+}
 
 /// HTTPS/HTTP feed. Relative `artifact.url`, `artifact.mirrors` and
 /// `signature_url` values are resolved against the manifest URL, matching the
@@ -73,23 +82,31 @@ impl HttpProvider {
         Ok(format!("{base}/{}", relative.trim_start_matches('/')))
     }
 
-    fn fetch(&self, url: &str, range: Option<u64>) -> Result<ureq::Response> {
+    fn fetch_once(&self, url: &str, range: Option<u64>) -> Result<ureq::Response> {
+        let mut request = self.agent.get(url);
+        if let Some(offset) = range {
+            request = request.set("Range", &format!("bytes={offset}-"));
+        }
+        request.call().map_err(|error| http_error(url, error))
+    }
+
+    /// 小响应体（manifest / 签名）走与 C++ 相同的重试预算：
+    /// 请求失败与响应体读取失败共用 MAX_ATTEMPTS。
+    fn fetch_body(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let mut request = self.agent.get(url);
-            if let Some(offset) = range {
-                request = request.set("Range", &format!("bytes={offset}-"));
-            }
-            match request.call() {
-                Ok(response) => return Ok(response),
+            let result = self
+                .fetch_once(url, None)
+                .and_then(|response| self.read_capped(response, max_bytes));
+            match result {
+                Ok(bytes) => return Ok(bytes),
                 Err(error) => {
-                    let retryable = is_retryable(&error);
-                    if retryable && attempt < MAX_ATTEMPTS {
-                        std::thread::sleep(Duration::from_millis(100 * attempt as u64));
+                    if error.retryable && attempt < MAX_ATTEMPTS {
+                        std::thread::sleep(retry_delay(attempt));
                         continue;
                     }
-                    return Err(http_error(url, error));
+                    return Err(error);
                 }
             }
         }
@@ -116,6 +133,7 @@ impl HttpProvider {
                 "http",
                 format!("failed to read response body: {error}"),
             )
+            .retryable()
         })?;
         if bytes.len() as u64 > max_bytes {
             return Err(Error::new(
@@ -150,7 +168,16 @@ impl HttpProvider {
         loop {
             attempt += 1;
             let offset = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-            let response = self.fetch(url, (offset > 0).then_some(offset))?;
+            let response = match self.fetch_once(url, (offset > 0).then_some(offset)) {
+                Ok(response) => response,
+                Err(error) => {
+                    if error.retryable && attempt < MAX_ATTEMPTS {
+                        std::thread::sleep(retry_delay(attempt));
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             let status = response.status();
             let append = status == 206 && offset > 0;
             let mut options = fs::OpenOptions::new();
@@ -168,7 +195,7 @@ impl HttpProvider {
             drop(file);
             if let Err(error) = copy_result {
                 if error.retryable && attempt < MAX_ATTEMPTS {
-                    std::thread::sleep(Duration::from_millis(100 * attempt as u64));
+                    std::thread::sleep(retry_delay(attempt));
                     continue;
                 }
                 return Err(error);
@@ -399,8 +426,7 @@ impl HttpProvider {
 
 impl UpdateProvider for HttpProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
-        let response = self.fetch(&self.manifest_url, None)?;
-        let raw = self.read_capped(response, MAX_MANIFEST_BYTES)?;
+        let raw = self.fetch_body(&self.manifest_url, MAX_MANIFEST_BYTES)?;
         let manifest = Manifest::parse(&raw)?;
         manifest.validate()?;
 
@@ -424,8 +450,7 @@ impl UpdateProvider for HttpProvider {
                         )
                     })?;
                 let url = self.resolve(url)?;
-                let response = self.fetch(&url, None)?;
-                let bytes = self.read_capped(response, MAX_SIGNATURE_BYTES)?;
+                let bytes = self.fetch_body(&url, MAX_SIGNATURE_BYTES)?;
                 let text = String::from_utf8(bytes).map_err(|error| {
                     Error::new(
                         ErrorCode::SignatureInvalid,
@@ -552,11 +577,8 @@ fn copy_body(
     }
 }
 
-fn is_retryable(error: &ureq::Error) -> bool {
-    match error {
-        ureq::Error::Status(status, _) => *status >= 500,
-        ureq::Error::Transport(_) => true,
-    }
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
 }
 
 fn http_error(url: &str, error: ureq::Error) -> Error {
@@ -567,7 +589,7 @@ fn http_error(url: &str, error: ureq::Error) -> Error {
                 "http",
                 format!("HTTP {status} for {url}"),
             );
-            error.retryable = status >= 500;
+            error.retryable = is_retryable_status(status);
             error
         }
         ureq::Error::Transport(transport) => Error::new(
@@ -595,6 +617,16 @@ mod tests {
                 .unwrap(),
             "https://cdn.example.com/app.bin"
         );
+    }
+
+    #[test]
+    fn retryable_status_matches_cpp_set() {
+        for status in [408, 425, 429, 500, 502, 599] {
+            assert!(is_retryable_status(status), "{status}");
+        }
+        for status in [400, 404, 416, 499, 600] {
+            assert!(!is_retryable_status(status), "{status}");
+        }
     }
 
     #[test]

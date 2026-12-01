@@ -420,7 +420,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 - 边缘层：`dl.xiaotu.online` CNAME 到 `xiaotu-update-sz.oss-cn-shenzhen.aliyuncs.com`；响应 `Server: AliyunOSS`，无 `Age` / `X-Cache` / `Via`，重复 GET 的 `x-oss-request-id` 每次不同，确认是 **OSS 直连而非 CDN**。
 - 缓存头：分别以 `Cache-Control: no-store` 与 `max-age=600` 上传对象，响应原样返回对应值；`If-None-Match` 命中 ETag 返回 `304 Not Modified`；没有边缘缓存可观测。
 - Range：`Range: bytes=0-1048575` 与 `bytes=1048576-` 均返回 `206` 且 `Content-Range` 正确；两段拼接的 SHA-256 与源文件一致。`curl --limit-rate` 中断在 409090 字节后 `curl -C -` 续传返回 `206 Content-Range: bytes 409090-12582911/12582912`，最终哈希一致。
-- 重试：本地故障注入下，503×2 后成功（3 次请求，间隔约 100/200 ms）；持续 503 与连接立即断开均恰好重试 3 次后失败，错误 `retryable=true`。公网侧：不存在的对象返回 `HTTP 404`，0.09 s 失败且不重试；被过滤的 8443 端口耗时 30.36 s（3 × 10 s 连接超时 + 退避）后报 `Network`。生产 OSS 的 5xx 未能主动诱导。
+- 重试：本地故障注入下，503×2 后成功（3 次请求，间隔约 100/200 ms）；持续 503 与连接立即断开均恰好重试 3 次后失败，错误 `retryable=true`。公网侧：不存在的对象返回 `HTTP 404`，0.09 s 失败且不重试；被过滤的 8443 端口耗时 30.36 s（3 × 10 s 连接超时 + 退避）后报 `Network`。生产 OSS 的 5xx 未能主动诱导。（以上为 2026-12-01 对齐 C++ 之前的记录；当前策略为 4 次、500ms 指数退避，见 [http-retry-policy.md](http-retry-policy.md)。）
 - 完整链路：相对 `artifact.url` 的清单 + detached Ed25519 签名；`relayup check` 识别 `2.0.0+2`，`relayup update --wait` 经 HTTPS 下载 4,467,600 字节、暂存、换入、重启演示应用并收到健康握手，journal `state=committed`、`health_passed=true`，安装文件 SHA-256 与清单一致。改用 `--health-mode failure` 后 `state=rolled_back`、`health_passed=false`，安装实体恢复为旧版。
 - 过程中发现并修复：HTTP provider 下载的 file payload 在 Unix 上是 0644，换入后重启报 `Permission denied (os error 13)`；`stage_from_http` 现在补齐执行位（`mode | 0o111`），并新增 `http_file_payload_is_marked_executable` 测试。
 - 清理：测试结束后删除 `relayup-test/` 下全部 6 个对象，前缀列表为 0，对应 URL 返回 404。
@@ -452,7 +452,7 @@ cargo test             # 单元 + 集成 + e2e（本机或 CI）
 3. **Range 透传**：先完整 GET 预热，再 `curl -r 0-1048575` 与 `-r 1048576-`。通过：两者均 `206`，`Content-Range` 的起始/结束/总长正确，拼接 SHA-256 与源文件一致。不通过：返回 `200` 全量、`Content-Range` 错误、拼接哈希不符。
 4. **断点续传**：`curl --limit-rate ... --max-time ...` 制造部分文件，再 `curl -C -`。通过：续传返回 `206` 且 `Content-Range` 从已有偏移开始，最终哈希一致。不通过：回 `200` 重下、`416`、或哈希不符。
 5. **更新器全链路**：用 CDN 域名作为 `--feed`，跑 check → 下载 → 替换 → 健康握手 → commit；再用 `--health-mode failure` 跑一次。通过：前者 `state=committed`、`health_passed=true`、安装哈希等于清单；后者 `state=rolled_back`。不通过：回滚失败、哈希不符、健康超时。
-6. **5xx / 超时重试**：在边缘或源站制造 503，或指向不可达端口。通过：恰好 3 次尝试（退避约 100/200 ms），最终错误 `retryable=true`；连接超时按 10 s/次。不通过：不重试、重试次数不对、把 4xx 当可重试。注：生产 OSS 的 5xx 未主动诱导，5xx 重试目前只有本地故障注入证据。
+6. **5xx / 超时重试**：在边缘或源站制造 503，或指向不可达端口。通过：恰好 4 次尝试（退避 500ms / 1s / 2s），408/425/429/5xx 可重试，最终错误 `retryable=true`；连接超时按 10 s/次。不通过：不重试、重试次数不对、把其他 4xx 当可重试。注：生产 OSS 的 5xx 未主动诱导，5xx 重试目前只有本地故障注入证据。
 
 **照单执行（本地缓存代理示例）**
 

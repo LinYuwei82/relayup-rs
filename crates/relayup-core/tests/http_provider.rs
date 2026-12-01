@@ -393,47 +393,52 @@ fn http_5xx_retries_then_fails_with_http_status() {
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
 
     let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
-    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
     assert_eq!(error.code, ErrorCode::HttpStatus);
     assert!(error.message.contains("HTTP 500"), "{}", error.message);
 
     let times = stamps.lock().unwrap();
-    assert_eq!(times.len(), 3);
+    assert_eq!(times.len(), 4);
     let first_gap = times[1].duration_since(times[0]);
     let second_gap = times[2].duration_since(times[1]);
-    eprintln!("5xx gaps: {first_gap:?}, {second_gap:?}");
+    let third_gap = times[3].duration_since(times[2]);
+    eprintln!("5xx gaps: {first_gap:?}, {second_gap:?}, {third_gap:?}");
     assert!(
-        first_gap >= Duration::from_millis(90),
+        first_gap >= Duration::from_millis(490) && first_gap < Duration::from_millis(1500),
         "first gap {first_gap:?}"
     );
     assert!(
-        second_gap >= Duration::from_millis(180),
+        second_gap >= Duration::from_millis(990) && second_gap < Duration::from_millis(2500),
         "second gap {second_gap:?}"
     );
     assert!(
-        first_gap < Duration::from_secs(1),
-        "first gap {first_gap:?}"
-    );
-    assert!(
-        second_gap < Duration::from_secs(1),
-        "second gap {second_gap:?}"
+        third_gap >= Duration::from_millis(1990) && third_gap < Duration::from_millis(3500),
+        "third gap {third_gap:?}"
     );
 }
 
 #[test]
-fn http_429_is_not_retried() {
+fn http_429_is_retried() {
     let payload = b"rate limited".to_vec();
     let feed = Arc::new(build_feed(&payload, json!({})));
-    let attempts = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
     let feed_route = route_feed(Arc::clone(&feed));
-    let counter = Arc::clone(&attempts);
+    let source = Arc::clone(&feed);
+    let counter = Arc::clone(&hits);
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/payload.bin" {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let hit = counter.fetch_add(1, Ordering::SeqCst);
+            if hit == 0 {
+                return Response {
+                    status: 429,
+                    declared_len: None,
+                    body: b"slow down".to_vec(),
+                };
+            }
             return Response {
-                status: 429,
+                status: 200,
                 declared_len: None,
-                body: b"slow down".to_vec(),
+                body: source.payload.clone(),
             };
         }
         feed_route(index, path, range)
@@ -442,10 +447,12 @@ fn http_429_is_not_retried() {
     let (manager, _work) = manager(&server, &feed);
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
 
-    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(error.code, ErrorCode::HttpStatus);
-    assert!(error.message.contains("HTTP 429"), "{}", error.message);
+    let started = Instant::now();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+    assert!(elapsed >= Duration::from_millis(490), "elapsed {elapsed:?}");
 }
 
 #[test]
@@ -484,7 +491,88 @@ fn http_recovers_after_transient_5xx() {
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
     eprintln!("recovered after {elapsed:?}");
-    assert!(elapsed >= Duration::from_millis(290), "elapsed {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(1490),
+        "elapsed {elapsed:?}"
+    );
+}
+
+#[test]
+fn http_manifest_body_read_failure_is_retried() {
+    let payload = b"manifest retry".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let source = Arc::clone(&feed);
+    let counter = Arc::clone(&hits);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/manifest.json" {
+            let hit = counter.fetch_add(1, Ordering::SeqCst);
+            let full = source.manifest.clone();
+            if hit == 0 {
+                let half = full.len() / 2;
+                return Response {
+                    status: 200,
+                    declared_len: Some(full.len()),
+                    body: full[..half].to_vec(),
+                };
+            }
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: full,
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let started = Instant::now();
+    let checked = manager.check("1.0.0", 1).unwrap();
+    let elapsed = started.elapsed();
+    assert!(checked.checked.is_some());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(elapsed >= Duration::from_millis(490), "elapsed {elapsed:?}");
+}
+
+#[test]
+fn http_signature_body_read_failure_is_retried() {
+    let payload = b"signature retry".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let source = Arc::clone(&feed);
+    let counter = Arc::clone(&hits);
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/manifest.sig" {
+            let hit = counter.fetch_add(1, Ordering::SeqCst);
+            let full = source.signature.clone();
+            if hit == 0 {
+                let half = full.len() / 2;
+                return Response {
+                    status: 200,
+                    declared_len: Some(full.len()),
+                    body: full[..half].to_vec(),
+                };
+            }
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: full,
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let started = Instant::now();
+    let checked = manager.check("1.0.0", 1).unwrap();
+    let elapsed = started.elapsed();
+    assert!(checked.checked.is_some());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(elapsed >= Duration::from_millis(490), "elapsed {elapsed:?}");
 }
 
 #[test]
@@ -512,7 +600,7 @@ fn http_truncated_body_is_retried_but_never_staged() {
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
 
     let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
     assert_eq!(error.code, ErrorCode::Network);
     assert!(
         !has_file_named(work.path(), "payload.bin"),
