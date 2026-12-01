@@ -544,11 +544,36 @@ fn end_to_end_commit_with_health_ready() {
     );
     let journal = fixture.journal();
     assert_eq!(journal.state, JournalState::Committed);
+    // journal 必须记录来源版本，供回滚排障；此前 C++ 侧恒为空/0。
+    assert_eq!(journal.from_version, "1.0.0");
+    assert_eq!(journal.from_build, 1);
     assert_eq!(fixture.installed_version(), "2.0.0");
     assert_eq!(
         fs::read_to_string(&fixture.marker).unwrap().trim(),
         "9.9.9\n99"
     );
+}
+
+/// 日期式 build 号必须全链路保留，不能被截断成 32 位。
+#[test]
+fn large_build_numbers_survive_the_full_chain() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    const TARGET: u64 = 202_612_011_501;
+    fixture.publish("2.0.0", TARGET);
+
+    let output = fixture.update("1.0.0", TARGET - 1, "ready", 0, true, None);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(journal.from_build, TARGET - 1);
+    assert_eq!(journal.to_build, TARGET);
+    assert_eq!(journal.to_version, "2.0.0");
+    assert_eq!(fixture.installed_version(), "2.0.0");
 }
 
 #[test]

@@ -374,6 +374,28 @@ mod tests {
     }
 
     #[test]
+    fn journal_preserves_from_and_to_build_as_64bit() {
+        let journal = Journal::new(
+            "demo",
+            "1.0.0",
+            202612011500,
+            "2.0.0",
+            202612011501,
+            &"a".repeat(64),
+            0,
+            InstallMode::Tree,
+            b"{\"product\":\"demo\"}",
+            "c2ln",
+            "release",
+            "00112233445566778899aabbccddeeff",
+        );
+        let parsed = parse(&journal.serialize().unwrap()).unwrap();
+        assert_eq!(parsed.from_version, "1.0.0");
+        assert_eq!(parsed.from_build, 202612011500);
+        assert_eq!(parsed.to_build, 202612011501);
+    }
+
+    #[test]
     fn atomic_journal_write() {
         let root = tempfile::tempdir().unwrap();
         let path = journal_path(root.path(), &sample().update_id);

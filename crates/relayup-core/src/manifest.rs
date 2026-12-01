@@ -417,4 +417,12 @@ mod tests {
         text.push_str("\"");
         assert!(check_json_depth(text.as_bytes(), MAX_JSON_DEPTH).is_ok());
     }
+
+    #[test]
+    fn preserves_large_build_numbers() {
+        let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
+        value["build"] = serde_json::json!(202612011501u64);
+        let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(manifest.build, 202612011501);
+    }
 }
