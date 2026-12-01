@@ -171,6 +171,8 @@ tree 模式对 payload 目录做确定性哈希：
 
 相对路径统一使用 `/` 分隔。feed payload、staging payload、事务 `new/`、安装目录四处使用同一函数，哈希一致才允许换入或提交。
 
+跨实现共享向量：`crates/relayup-core/tests/vectors/tree_hash_vectors.json` 同时记录 `expected.cpp` 与 `expected.rust`，覆盖相对链接、多级目录、空目录、大小写、特殊字符、反斜杠文件名与非法 UTF-8。**注意：C++ 与 Rust 当前的树哈希约定并不相同**——C++ 带 `updater-tree-v1` 前缀、只记录文件/链接、按原始路径排序；Rust 使用 `D/F/L` 记录且包含目录与文件大小、要求 UTF-8。同一目录树两侧哈希不同，本文件用于分别锁定两侧约定、防止单侧漂移，不代表两端可直接互换哈希。
+
 ---
 
 ## 4. journal 状态机与回滚语义

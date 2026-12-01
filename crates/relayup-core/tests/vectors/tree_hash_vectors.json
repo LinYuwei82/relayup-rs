@@ -1,0 +1,230 @@
+{
+  "schema": 1,
+  "note": "C++ 与 Rust 目前使用不同的目录树哈希约定：C++ 以 updater-tree-v1 前缀、只记录文件/链接、按原始路径排序；Rust 使用 D/F/L 前缀、包含目录与文件大小、要求 UTF-8 并把反斜杠改写为斜杠。expected.cpp / expected.rust 分别由两套约定独立计算，不一致属于已知约定差异，不是漂移。",
+  "vectors": [
+    {
+      "name": "relative_symlink_basic",
+      "description": "根目录文件 + 指向同目录文件的相对链接",
+      "platforms": [
+        "unix"
+      ],
+      "entries": [
+        {
+          "type": "file",
+          "path": "app",
+          "content_b64": "YmluYXJ5Cg=="
+        },
+        {
+          "type": "symlink",
+          "path": "app-link",
+          "target": "app"
+        }
+      ],
+      "expected": {
+        "cpp": "c69ef18b94558e6c278737cc5a00311bc0330253b99904634ded1bbea84a2e45",
+        "rust": "c62a86a92171f0864d180ad173eb3c00ec2647cb37a74637a8c98ee312271585"
+      }
+    },
+    {
+      "name": "nested_dirs_and_multilevel_link",
+      "description": "多级目录、目录内相对链接、跨目录但仍在根内的相对链接",
+      "platforms": [
+        "unix"
+      ],
+      "entries": [
+        {
+          "type": "dir",
+          "path": "A"
+        },
+        {
+          "type": "dir",
+          "path": "A/B"
+        },
+        {
+          "type": "file",
+          "path": "A/B/tool",
+          "content_b64": "dG9vbAo="
+        },
+        {
+          "type": "symlink",
+          "path": "A/current",
+          "target": "B/tool"
+        },
+        {
+          "type": "file",
+          "path": "app",
+          "content_b64": "cm9vdC1hcHAK"
+        },
+        {
+          "type": "symlink",
+          "path": "A/B/up-app",
+          "target": "../../app"
+        }
+      ],
+      "expected": {
+        "cpp": "d2a9eac115f4d21e799ac78bbfbd5a176b40968be6bb1c4889a6fcb254419703",
+        "rust": "36c79e6c784ac34760be8fcf704c82ad9c684e0c6329ac6c172072cfb8dc4b6d"
+      }
+    },
+    {
+      "name": "empty_dirs",
+      "description": "空目录参与 Rust 哈希、不参与 C++ 哈希",
+      "platforms": [
+        "unix",
+        "windows"
+      ],
+      "entries": [
+        {
+          "type": "dir",
+          "path": "empty"
+        },
+        {
+          "type": "dir",
+          "path": "nested"
+        },
+        {
+          "type": "dir",
+          "path": "nested/empty"
+        },
+        {
+          "type": "file",
+          "path": "root.txt",
+          "content_b64": "cm9vdAo="
+        }
+      ],
+      "expected": {
+        "cpp": "5c4c62c6943760ffd9090cd1304aa5ef73b1ef87ca060607f60bcefd490b41fa",
+        "rust": "9d68f22c12dd6cea31dc1bcb68b123c144d8e8da5c6d4e222ff90a7e4b8d31a7"
+      }
+    },
+    {
+      "name": "case_sensitive_names",
+      "description": "仅大小写不同的文件名，按字节序排序",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires_case_sensitive_fs": true,
+      "entries": [
+        {
+          "type": "file",
+          "path": "Readme",
+          "content_b64": "QQ=="
+        },
+        {
+          "type": "file",
+          "path": "readme",
+          "content_b64": "Qg=="
+        },
+        {
+          "type": "file",
+          "path": "README",
+          "content_b64": "Qw=="
+        }
+      ],
+      "expected": {
+        "cpp": "012b1e2df33c049a055eb22f5eb8c830a306fefc376ad447489b1d6f4bf5f6f6",
+        "rust": "be9d7d157db0e13ddaef26730845c0b4c7f756e72ab6c4c7f677370c4b1076d9"
+      }
+    },
+    {
+      "name": "special_chars",
+      "description": "空格、中文、#、%、+、~ 等可移植特殊字符及带空格目录",
+      "platforms": [
+        "unix",
+        "windows"
+      ],
+      "entries": [
+        {
+          "type": "file",
+          "path": "a file.txt",
+          "content_b64": "c3BhY2U="
+        },
+        {
+          "type": "file",
+          "path": "中文.txt",
+          "content_b64": "dW5pY29kZQ=="
+        },
+        {
+          "type": "file",
+          "path": "#hash.txt",
+          "content_b64": "aGFzaA=="
+        },
+        {
+          "type": "file",
+          "path": "100%+.txt",
+          "content_b64": "cGVyY2VudA=="
+        },
+        {
+          "type": "dir",
+          "path": "dir with space"
+        },
+        {
+          "type": "file",
+          "path": "dir with space/sub~1.txt",
+          "content_b64": "bmVzdGVk"
+        }
+      ],
+      "expected": {
+        "cpp": "e2fad7d350044f7066f26c4235de567ad6610bfe28b4371a6ff4c5c097aab616",
+        "rust": "07ed64d3cac336c0abb8f4f3a7ece2224af946648a578b2987e84fc53ba07006"
+      }
+    },
+    {
+      "name": "separator_backslash_name",
+      "description": "POSIX 文件名含反斜杠：Rust 会改写为 /，C++ 保留原字节",
+      "platforms": [
+        "unix"
+      ],
+      "entries": [
+        {
+          "type": "file",
+          "path": "back\\slash.txt",
+          "content_b64": "YmFja3NsYXNo"
+        },
+        {
+          "type": "file",
+          "path": "colon:name.txt",
+          "content_b64": "Y29sb24="
+        },
+        {
+          "type": "dir",
+          "path": "sub"
+        },
+        {
+          "type": "file",
+          "path": "sub/normal.txt",
+          "content_b64": "bm9ybWFs"
+        }
+      ],
+      "expected": {
+        "cpp": "ea967b034b6ca122f37e92e1393d947d4dce5d6487ad5139087d1be2a8a8aeb7",
+        "rust": "6d8139e45f3fb1ff15695d7f0c4086eb8d438591d21675912f43ae1b6898e568"
+      }
+    },
+    {
+      "name": "invalid_utf8_name",
+      "description": "非法 UTF-8 文件名：Rust 拒绝，C++ 按原始字节哈希；macOS 文件系统拒绝创建，仅 Linux 可跑",
+      "platforms": [
+        "linux"
+      ],
+      "entries": [
+        {
+          "type": "file",
+          "path_b64": "YmFkLf8tbmFtZS50eHQ=",
+          "content_b64": "eA=="
+        },
+        {
+          "type": "file",
+          "path": "ok.txt",
+          "content_b64": "eQ=="
+        }
+      ],
+      "expected": {
+        "cpp": "6306e41f98386bdd2aed67eb3255973f694dee7b6971cb8cb209fe0667c02319",
+        "rust": null,
+        "rust_error": "Unsupported"
+      }
+    }
+  ]
+}
