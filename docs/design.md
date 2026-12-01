@@ -44,7 +44,7 @@
 - **更新器重新校验**：不信任宿主传来的路径、哈希或命令行；只从可信策略和签名清单取授权。
 - **持久化事务**：每一步状态写入 journal，进程被杀后可以恢复。
 - **健康握手**：新应用真正可用后报告 ready；超时、提前退出、显式 failure 都回滚。
-- **失败走返回值**：Rust 使用 `Result<T, Error>`，错误码与 relayup 同名。
+- **失败走返回值**：Rust 使用 `Result<T, Error>`，错误码与 relayup 同名；证书校验失败使用 `Security`（数值 19，对应 C++ `RELAYUP_ERROR_SECURITY`）。
 
 ---
 

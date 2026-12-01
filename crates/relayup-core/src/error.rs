@@ -24,6 +24,8 @@ pub enum ErrorCode {
     Unsupported,
     Internal,
     InvalidPatch,
+    /// 对应 C++ `ErrorCode::Security` / `RELAYUP_ERROR_SECURITY = 19`。
+    Security,
 }
 
 impl ErrorCode {
@@ -48,6 +50,7 @@ impl ErrorCode {
             ErrorCode::Unsupported => "Unsupported",
             ErrorCode::Internal => "Internal",
             ErrorCode::InvalidPatch => "InvalidPatch",
+            ErrorCode::Security => "Security",
         }
     }
 }
@@ -120,3 +123,13 @@ impl From<serde_json::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorCode;
+
+    #[test]
+    fn security_error_code_matches_cpp_position() {
+        assert_eq!(ErrorCode::Security as i32, 19);
+    }
+}

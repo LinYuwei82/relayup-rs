@@ -22,6 +22,52 @@ struct Response {
 
 type Handler = Arc<dyn Fn(usize, &str, Option<u64>) -> Response + Send + Sync>;
 
+// 自签名测试证书（CN=localhost，10 年有效），仅用于制造真实的 TLS 校验失败。
+const TEST_TLS_CERT_DER_B64: &str = "MIIBWzCCAQKgAwIBAgIUI9WC9CXYoOg1V+OrM6iis99AXNMwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMTIzMTkyMVoXDTM2MTEyODIzMTkyMVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy1K8ST9pF12kKWLCbbHbb3+kkFu/Usi45kWvU9vI9/LF0gkEIcAsEa+C8Z7a+6mzFJolE0cW7CqSWReTV0BLnaMyMDAwHQYDVR0OBBYEFOA6gZZPShNyGvnWRtbNkZ5BWb+NMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgF/JojIhAB4JEJE3N6ExYIUQRWHXMuQr9YwyHr0eIEYsCIEfscElwlGbLY1UP7PYLLRLxvce3/tfafiggUD4nPyWT";
+const TEST_TLS_KEY_DER_B64: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg5FZ1+i3QVORCXcL2drvAFs8r1NLfAy30fhtr5gNvMV+hRANCAATLUrxJP2kXXaQpYsJtsdtvf6SQW79SyLjmRa9T28j38sXSCQQhwCwRr4Lxntr7qbMUmiUTRxbsKpJZF5NXQEud";
+
+fn start_self_signed_tls(attempts: Arc<AtomicUsize>) -> u16 {
+    use base64::Engine as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+    let cert = CertificateDer::from(
+        base64::engine::general_purpose::STANDARD
+            .decode(TEST_TLS_CERT_DER_B64)
+            .expect("test certificate"),
+    );
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        base64::engine::general_purpose::STANDARD
+            .decode(TEST_TLS_KEY_DER_B64)
+            .expect("test key"),
+    ));
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("test tls config"),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls listener");
+    let port = listener.local_addr().expect("tls addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let connection = match ServerConnection::new(Arc::clone(&config)) {
+                Ok(connection) => connection,
+                Err(_) => continue,
+            };
+            let mut tls = StreamOwned::new(connection, stream);
+            let mut buffer = [0u8; 1024];
+            let _ = std::io::Read::read(&mut tls, &mut buffer);
+        }
+    });
+    port
+}
+
 struct TestServer {
     base: String,
     shutdown: Arc<AtomicBool>,
@@ -637,6 +683,56 @@ fn http_short_body_is_rejected_as_a_hash_mismatch() {
     assert_eq!(error.code, ErrorCode::HashMismatch);
     assert!(!has_file_named(work.path(), "payload.bin"));
     assert!(!has_file_named(work.path(), "payload.bin.part"));
+}
+
+#[test]
+fn https_certificate_error_is_security_and_not_retried() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let port = start_self_signed_tls(Arc::clone(&attempts));
+    let provider =
+        HttpProvider::new(format!("https://127.0.0.1:{port}/feed/manifest.json")).unwrap();
+
+    let started = Instant::now();
+    let error = provider.fetch_manifest().unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, ErrorCode::Security);
+    assert!(!error.retryable);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    eprintln!("certificate error: attempts=1 elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+}
+
+#[test]
+fn security_error_still_fails_over_to_a_mirror() {
+    let payload = b"mirror after certificate error".to_vec();
+    let tls_attempts = Arc::new(AtomicUsize::new(0));
+    let tls_port = start_self_signed_tls(Arc::clone(&tls_attempts));
+    let feed = Arc::new(build_feed(
+        &payload,
+        json!({
+            "url": format!("https://127.0.0.1:{tls_port}/payload.bin"),
+            "mirrors": ["mirror/payload.bin"],
+        }),
+    ));
+    let feed_route = route_feed(Arc::clone(&feed));
+    let mirror_payload = payload.clone();
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/mirror/payload.bin" {
+            return Response {
+                status: 200,
+                declared_len: None,
+                body: mirror_payload.clone(),
+            };
+        }
+        feed_route(index, path, range)
+    });
+    let server = TestServer::start(handler);
+    let (manager, _work) = manager(&server, &feed);
+
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+    assert_eq!(tls_attempts.load(Ordering::SeqCst), 1);
 }
 
 #[test]

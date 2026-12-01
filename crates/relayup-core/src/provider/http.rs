@@ -581,7 +581,42 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429 | 500..=599)
 }
 
+fn certificate_error_detail(error: &ureq::Error) -> Option<String> {
+    let ureq::Error::Transport(transport) = error else {
+        return None;
+    };
+    let mut detail = transport.to_string();
+    let mut source = std::error::Error::source(transport);
+    while let Some(cause) = source {
+        if !detail.is_empty() {
+            detail.push_str(": ");
+        }
+        detail.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    let lower = detail.to_ascii_lowercase();
+    const MARKERS: [&str; 5] = [
+        "certificate",
+        "unknownissuer",
+        "invalid peer",
+        "self-signed",
+        "self signed",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        Some(detail)
+    } else {
+        None
+    }
+}
+
 fn http_error(url: &str, error: ureq::Error) -> Error {
+    if let Some(detail) = certificate_error_detail(&error) {
+        return Error::new(
+            ErrorCode::Security,
+            "http",
+            format!("TLS certificate verification failed: {detail} ({url})"),
+        );
+    }
     match error {
         ureq::Error::Status(status, _) => {
             let mut error = Error::new(
