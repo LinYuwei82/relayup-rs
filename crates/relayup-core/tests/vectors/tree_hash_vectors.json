@@ -217,6 +217,51 @@
       "expected": {
         "cpp": "6306e41f98386bdd2aed67eb3255973f694dee7b6971cb8cb209fe0667c02319"
       }
+    },
+    {
+      "name": "windows_non_ascii_names",
+      "description": "Windows 场景：含非 ASCII 文件名与目录名（BMP 字符），路径按 UTF-8 generic 字节参与哈希",
+      "platforms": [
+        "windows"
+      ],
+      "entries": [
+        {
+          "type": "file",
+          "path": "说明.txt",
+          "content_b64": "cmVhZG1lCg=="
+        },
+        {
+          "type": "dir",
+          "path": "数据"
+        },
+        {
+          "type": "file",
+          "path": "数据/éèü-测试.bin",
+          "content_b64": "cGF5bG9hZAo="
+        },
+        {
+          "type": "file",
+          "path": "naïve-Ünïcode.txt",
+          "content_b64": "dW5pY29kZQo="
+        },
+        {
+          "type": "file",
+          "path": "русский.txt",
+          "content_b64": "Y3lyaWxsaWMK"
+        },
+        {
+          "type": "dir",
+          "path": "空目录"
+        },
+        {
+          "type": "file",
+          "path": "ascii.txt",
+          "content_b64": "cGxhaW4K"
+        }
+      ],
+      "expected": {
+        "cpp": "e8f8fba6ee3d4f3b87dbcb440af65640ed2ef7b8cb1400d0b1ea49d83dab85ed"
+      }
     }
   ]
 }
