@@ -209,6 +209,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    // 断言平台常量为假本身是编译期事实，此处刻意锁定 Windows 的取值。
+    #[allow(clippy::assertions_on_constants)]
     fn windows_rejects_every_symlink_with_unsupported() {
         assert!(!PAYLOAD_SYMLINKS_ALLOWED);
         let root = tempfile::tempdir().unwrap();
