@@ -98,10 +98,14 @@ fn invalid(stage: &str, message: impl Into<String>) -> Error {
     Error::new(ErrorCode::InvalidManifest, stage, message.into())
 }
 
+fn unsupported(stage: &str, message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::Unsupported, stage, message.into())
+}
+
 /// 复制一个符号链接到 `destination`，保持相对目标不变。
 pub fn copy_symlink(source: &Path, destination: &Path, relative: &Path, stage: &str) -> Result<()> {
     if !PAYLOAD_SYMLINKS_ALLOWED {
-        return Err(invalid(
+        return Err(unsupported(
             stage,
             format!("当前平台更新包不允许符号链接：{}", source.display()),
         ));
@@ -124,7 +128,7 @@ pub fn make_symlink(
     stage: &str,
 ) -> Result<()> {
     if !PAYLOAD_SYMLINKS_ALLOWED {
-        return Err(invalid(
+        return Err(unsupported(
             stage,
             format!("当前平台更新包不允许符号链接：{}", destination.display()),
         ));
@@ -197,5 +201,28 @@ mod tests {
         }
         assert!(validate_link_target(Path::new("link"), Path::new(""), "test").is_err());
         assert!(validate_link_target(Path::new("link"), Path::new("link"), "test").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_every_symlink_with_unsupported() {
+        assert!(!PAYLOAD_SYMLINKS_ALLOWED);
+        let root = tempfile::tempdir().unwrap();
+        let error = make_symlink(
+            Path::new("dir/link"),
+            Path::new("target"),
+            &root.path().join("link"),
+            "test",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        let error = copy_symlink(
+            &root.path().join("missing"),
+            &root.path().join("dst"),
+            Path::new("dst"),
+            "test",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
     }
 }

@@ -267,10 +267,11 @@ mod tests {
         let code = unpack(&archive, &root.path().join("out"), 1024, 10, None)
             .unwrap_err()
             .code;
-        assert!(
-            matches!(code, ErrorCode::Unsupported | ErrorCode::InvalidManifest),
-            "unexpected code: {code:?}"
-        );
+        // Windows 必须明确返回 Unsupported；POSIX 上是目标校验失败。
+        #[cfg(windows)]
+        assert_eq!(code, ErrorCode::Unsupported);
+        #[cfg(unix)]
+        assert_eq!(code, ErrorCode::InvalidManifest);
         let _ = io::sink().flush();
     }
 
