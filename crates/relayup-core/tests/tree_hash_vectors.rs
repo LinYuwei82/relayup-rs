@@ -37,6 +37,8 @@ struct Entry {
     #[serde(default)]
     content_b64: Option<String>,
     #[serde(default)]
+    // 仅 unix 分支创建符号链接，Windows 上该字段不读取。
+    #[cfg_attr(not(unix), allow(dead_code))]
     target: Option<String>,
 }
 
