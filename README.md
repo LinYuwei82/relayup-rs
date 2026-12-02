@@ -171,12 +171,12 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 112 项全绿（71 core + 15 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）；HTTP 增量失败路径（404 / 坏补丁 / 超限 / 超时 / mirror 回退）、真实进程终止恢复与同卷断言的单测已覆盖；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 108 项全绿（68 core + 14 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，12600K 真机）；`TerminateProcess` 真实终止与独占句柄文件占用（`CreateFileW` 不共享）恢复实测；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 112 项全绿（71 core + 15 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，Debian 13 真机）；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑；`SIGKILL` 真实终止恢复与同卷断言单测通过 |
+| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 126 项全绿（75 core + 25 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，2026-12-02 本机实跑 HEAD `ef5dce7`）；HTTP 重试/退避、TLS 证书错误映射、增量失败回退、真实进程终止恢复与同卷断言的单测已覆盖；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 按当前平台条件统计 122 项（72 core + 24 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）；最近一次 12600K 真机全绿为 2026-12-01 HEAD `1ea6207` 的 108 项，新增 retry/TLS/helper/tree_delta 用例待复跑；`TerminateProcess` 真实终止与独占句柄文件占用（`CreateFileW` 不共享）恢复实测；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
+| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 按当前平台条件统计 126 项（75 core + 25 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）；最近一次真机全绿为 2026-12-01 HEAD `1ea6207` 的 112 项；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑；`SIGKILL` 真实终止恢复与同卷断言单测通过 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时按 4 次策略重试（2026-12-01 起对齐 C++）；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
-**测试计数口径与时点：** 上表数字为 `cargo test --workspace` 各 test binary `test result:` 的通过数累加（含 0 项的 doc-tests），统计于 2026-12-01、HEAD `1ea6207`，三台真机（macOS 本机、Debian 13、12600K）实跑。macOS 与 Linux 均为 112；Windows 为 108，差异为 core 少 3（Windows 有 SID/named pipe/Authenticode 等平台用例，但 Unix 专属用例更多，净少 3）、HTTP 少 1（`http_file_payload_is_marked_executable` 仅 Unix），e2e 两侧均 19（Unix 专属 2 项、Windows 专属 2 项相互抵消）。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；测试增删后以当次 CI 汇总为准，并同步更新本表与 `docs/design.md`。
+**测试计数口径与时点：** 上表数字为 `cargo test --workspace` 各 test binary `test result:` 的通过数累加（含 0 项的 doc-tests）。当前代码按平台条件统计：macOS / Linux 126（75 core + 25 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量），Windows 122（72 core + 24 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）。macOS 于 2026-12-02 本机实跑 HEAD `ef5dce7` 全绿；Windows / Linux 最近一次真机全绿为 2026-12-01 HEAD `1ea6207` 的 108 / 112 项，新增 retry/TLS/helper/tree_delta 用例待复跑。Windows 与 macOS/Linux 的差异为 core 少 3（Windows 有 SID/named pipe/Authenticode 等平台用例，但 Unix 专属用例更多，净少 3）、HTTP 少 1（`http_file_payload_is_marked_executable` 仅 Unix），e2e 两侧均 19（Unix 专属 2 项、Windows 专属 2 项相互抵消）。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；测试增删后以当次 CI 汇总为准，并同步更新本表与 `docs/design.md`。
 
 **CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
 
@@ -215,17 +215,22 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 ## 仓库结构
 
 ```text
-crates/relayup-core/  清单、签名、provider、journal、事务、健康、helper、platform、events
+crates/relayup-core/  manager / journal / state / policy / transaction / provider / archive / delta
+                      / health / helper / platform / process / scheduler / events / lock / hash
+                      / links / fsutil / failpoint / manifest / signature / version / error
+                      examples/tree_delta_lab.rs（树级增量实验）
 crates/relayup-cli/   relayup / relayup-updater / relayup-helper / relayup-service / relayup-boot / relayup-demo-app
 crates/relayup-ffi/   C ABI（cdylib + staticlib）与 include/relayup.h
-docs/design.md        设计、状态机、安全边界与验证基线
-.github/workflows/    CI（三平台测试）与 tag 发布
+docs/                 design.md / http-retry-policy.md / tree-hash-protocol.md
+                      experiments/tree-delta.md / release-notes/
+scripts/              release-macos.sh / merge-sha256sums.sh
+.github/workflows/    ci.yml / release.yml / gitee-mirror.yml
 ```
 
 ## CI 与发布
 
 - CI（`.github/workflows/ci.yml`）：push 到 `main` 与 PR 触发 Ubuntu / macOS / Windows 三平台矩阵，运行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；另有 MSRV job 从 `Cargo.toml` 读取 `rust-version`（当前 **1.88**）并用该版本实际编译、跑全部测试，以及 Dependency audit job 运行 `cargo audit`（RustSec Advisory DB）。
-- Release（`.github/workflows/release.yml`）：push `v*` tag 只做 **Linux/Windows 构建 + 测试**并上传 Actions artifacts，**不创建 Release**；对外发布必须在 Actions 里手动 `workflow_dispatch` 并输入已构建成功的 tag（例如 `v0.3.5`），publish job 下载该 tag 构建 run 的 Linux/Windows 产物、校验文件、合并 `SHA256SUMS.txt` 后再创建 GitHub Release，不重复编译。**macOS 不在 GitHub runner 上构建**：`macos-latest` 排队超过约 15 分钟会被 GitHub 自动 cancelled，会把整条发布链拖红；macOS 一律在本机用 `scripts/release-macos.sh` 构建、签名、公证，发布后再 `gh release upload` 补传（publish 已容忍 macOS 产物缺失）。发行说明取自 `docs/release-notes/<tag>.md`。Windows Authenticode 签名未接入（无代码签名证书）。发布完成后 publish job 会 dispatch 独立的 `.github/workflows/gitee-mirror.yml`，把 Release 资产与发行说明异步同步到 Gitee；镜像失败不影响 GitHub 发布结果，可手动重跑并支持文件级断点续传。镜像需要仓库 secret `GITEE_TOKEN`；可选仓库变量 `GITEE_REPO` 覆盖默认地址 `lin-yuwei168/relayup-rs`。
+- Release（`.github/workflows/release.yml`）：push `v*` tag 只做 **Linux/Windows 构建 + 测试**并上传 Actions artifacts，**不创建 Release**；对外发布必须在 Actions 里手动 `workflow_dispatch` 并输入已构建成功的 tag（例如当前最新 `v0.2.0`），publish job 下载该 tag 构建 run 的 Linux/Windows 产物、校验文件、合并 `SHA256SUMS.txt` 后再创建 GitHub Release，不重复编译。**macOS 不在 GitHub runner 上构建**：`macos-latest` 排队超过约 15 分钟会被 GitHub 自动 cancelled，会把整条发布链拖红；macOS 一律在本机用 `scripts/release-macos.sh` 构建、签名、公证，发布后用 `scripts/merge-sha256sums.sh` 补传（publish 已容忍 macOS 产物缺失）。发行说明取自 `docs/release-notes/<tag>.md`。Windows Authenticode 签名未接入（无代码签名证书）。发布完成后 publish job 会 dispatch 独立的 `.github/workflows/gitee-mirror.yml`，把 Release 资产与发行说明异步同步到 Gitee；镜像失败不影响 GitHub 发布结果，可手动重跑并支持文件级断点续传。镜像需要仓库 secret `GITEE_TOKEN`；可选仓库变量 `GITEE_REPO` 覆盖默认地址 `lin-yuwei168/relayup-rs`。
 
 - 首个正式版本为 `v0.1.0`：
 
@@ -246,7 +251,7 @@ GitHub 仓库不再需要 macOS 的 `APPLE_*` secrets。本机需要：登录钥
 export APPLE_ID=...
 export APPLE_TEAM_ID=...
 export APPLE_APP_SPECIFIC_PASSWORD='<Apple ID 的 app-specific password>'  # 不要写进仓库
-./scripts/release-macos.sh --version 0.3.5 --arch arm64
+./scripts/release-macos.sh --version 0.2.0 --arch arm64
 ```
 
 脚本依次执行：`cargo build --release --workspace --target aarch64-apple-darwin` → 对六个二进制 `codesign --options runtime --timestamp` → 打 `tar.gz` 与 DMG → 签 DMG → `xcrun notarytool submit --wait` → `stapler staple/validate` → `spctl` 校验 → 生成 `SHA256SUMS-macos-arm64.txt`。`--arch x86_64` 使用 `x86_64-apple-darwin`，产物名与 CI 口径一致（`relayup-rs-v<version>-macos-<arch>.tar.gz` / `.dmg`）。
@@ -254,13 +259,10 @@ export APPLE_APP_SPECIFIC_PASSWORD='<Apple ID 的 app-specific password>'  # 不
 发布后补传：
 
 ```bash
-gh release upload v0.3.5 \
-  dist/relayup-rs-v0.3.5-macos-arm64.tar.gz \
-  dist/relayup-rs-v0.3.5-macos-arm64.dmg \
-  dist/SHA256SUMS-macos-arm64.txt
+scripts/merge-sha256sums.sh --tag v0.2.0
 ```
 
-随后把 macOS 的校验行并入 Release 的 `SHA256SUMS.txt`（`gh release download` → 追加 → `sort -k2` → `gh release upload --clobber`），再重跑 `gitee-mirror`，让 Gitee 拿到完整资产。脚本末尾会打印这两步的现成命令。
+该脚本会补传 `dist/` 下的 tar.gz / DMG 与 `SHA256SUMS-macos-<arch>.txt`，把 macOS 校验行并入 Release 的 `SHA256SUMS.txt`（`gh release download` → 追加 → `sort -k2` → `gh release upload --clobber`）；加 `--mirror` 会随后触发 `gitee-mirror`，让 Gitee 拿到完整资产。`--skip-assets` 只合并校验文件，`--dry-run` 只打印不写入。脚本依赖已登录的 `gh`。
 
 ## 许可证
 

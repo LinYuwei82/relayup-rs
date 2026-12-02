@@ -3,10 +3,10 @@
 # 合并进 Release 的 SHA256SUMS.txt，最后可选触发 Gitee 镜像。
 #
 # 用法：
-#   scripts/merge-sha256sums.sh --tag v0.3.5
-#   scripts/merge-sha256sums.sh --tag v0.3.5 --skip-assets
-#   scripts/merge-sha256sums.sh --tag v0.3.5 --dry-run
-#   scripts/merge-sha256sums.sh --tag v0.3.5 --mirror
+#   scripts/merge-sha256sums.sh --tag v0.2.0
+#   scripts/merge-sha256sums.sh --tag v0.2.0 --skip-assets
+#   scripts/merge-sha256sums.sh --tag v0.2.0 --dry-run
+#   scripts/merge-sha256sums.sh --tag v0.2.0 --mirror
 #
 # 依赖：gh（已登录，具备 repo 权限）、awk、sort、find。
 set -euo pipefail
@@ -23,7 +23,7 @@ usage() {
 usage: scripts/merge-sha256sums.sh --tag <tag> [options]
 
 options:
-  --tag <tag>       release tag, e.g. v0.3.5 (required)
+  --tag <tag>       release tag, e.g. v0.2.0 (required)
   --repo <owner/repo>  GitHub repo (default: LinYuwei82/relayup-rs)
   --dist <dir>      directory with macOS artifacts (default: dist)
   --skip-assets     only merge/upload SHA256SUMS.txt, do not upload tar.gz/dmg

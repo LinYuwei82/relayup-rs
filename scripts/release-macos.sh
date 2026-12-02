@@ -3,7 +3,7 @@
 #
 # 用法：
 #   APPLE_ID=... APPLE_TEAM_ID=... APPLE_APP_SPECIFIC_PASSWORD=... \
-#     scripts/release-macos.sh --version 0.3.5 --arch arm64
+#     scripts/release-macos.sh --version 0.2.0 --arch arm64
 #
 # 产物口径与 CI 一致：
 #   relayup-rs-v<version>-macos-<arch>.tar.gz
@@ -149,13 +149,6 @@ built:
   $OUTPUT_DIR/$NAME.dmg
   $OUTPUT_DIR/$SUMS
 
-upload to the existing GitHub Release:
-  gh release upload ${TAG} "$OUTPUT_DIR/$NAME.tar.gz" "$OUTPUT_DIR/$NAME.dmg" "$OUTPUT_DIR/$SUMS"
-
-after uploading, refresh the combined checksums and re-run the Gitee mirror:
-  gh release download ${TAG} -p SHA256SUMS.txt -O /tmp/SHA256SUMS.txt
-  cat "$OUTPUT_DIR/$SUMS" >> /tmp/SHA256SUMS.txt
-  sort -k2 -o /tmp/SHA256SUMS.txt /tmp/SHA256SUMS.txt
-  gh release upload ${TAG} /tmp/SHA256SUMS.txt --clobber
-  gh workflow run gitee-mirror.yml -f tag=${TAG}
+upload to the existing GitHub Release, merge checksums and re-run the Gitee mirror:
+  scripts/merge-sha256sums.sh --tag ${TAG} --mirror
 EOF
