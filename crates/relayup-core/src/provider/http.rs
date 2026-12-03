@@ -1,5 +1,6 @@
 use crate::error::{Error, ErrorCode, Result};
-use crate::fsutil::{safe_relative_path, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES};
+use crate::fsutil::safe_relative_path;
+use crate::envelope::MAX_ENVELOPE_BYTES;
 use crate::hash::sha256_file;
 use crate::manifest::{Artifact, InstallMode, Manifest};
 use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
@@ -19,10 +20,11 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis((RETRY_BASE_DELAY_MS << shift).min(RETRY_MAX_DELAY_MS))
 }
 
-/// HTTPS/HTTP feed. Relative `artifact.url`, `artifact.mirrors` and
-/// `signature_url` values are resolved against the manifest URL, matching the
-/// file provider's "safe relative path" rule. Absolute `https://` URLs are
-/// used as-is; absolute `http://` URLs are only accepted for localhost.
+/// HTTPS/HTTP feed. The manifest URL serves the v3 unified envelope.
+/// Relative `artifact.url` and `artifact.mirrors` values are resolved against
+/// the manifest URL, matching the file provider's "safe relative path" rule.
+/// Absolute `https://` URLs are used as-is; absolute `http://` URLs are only
+/// accepted for localhost.
 /// Binary deltas use the same RLDP2 patch format as the file provider and are
 /// applied streaming; unavailable or mismatching patches fall back to the full
 /// artifact.
@@ -426,52 +428,18 @@ impl HttpProvider {
 
 impl UpdateProvider for HttpProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
-        let raw = self.fetch_body(&self.manifest_url, MAX_MANIFEST_BYTES)?;
-        let manifest = Manifest::parse(&raw)?;
+        // The manifest URL serves the v3 unified envelope; the envelope text
+        // is capped by MAX_ENVELOPE_BYTES and the decoded payload by the
+        // manifest cap inside the parser.
+        let envelope_text = self.fetch_body(&self.manifest_url, MAX_ENVELOPE_BYTES)?;
+        let envelope = crate::envelope::parse_envelope(&envelope_text)?;
+        let manifest = Manifest::parse(&envelope.payload)?;
         manifest.validate()?;
-
-        let signature = match manifest
-            .signature
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(inline) => inline.to_string(),
-            None => {
-                let url = manifest
-                    .signature_url
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::InvalidManifest,
-                            "signature",
-                            "manifest does not declare a signature",
-                        )
-                    })?;
-                let url = self.resolve(url)?;
-                let bytes = self.fetch_body(&url, MAX_SIGNATURE_BYTES)?;
-                let text = String::from_utf8(bytes).map_err(|error| {
-                    Error::new(
-                        ErrorCode::SignatureInvalid,
-                        "signature",
-                        format!("signature is not UTF-8: {error}"),
-                    )
-                })?;
-                text.trim().to_string()
-            }
-        };
-        if signature.is_empty() {
-            return Err(Error::new(
-                ErrorCode::SignatureInvalid,
-                "signature",
-                "signature is empty",
-            ));
-        }
         Ok(ManifestBundle {
-            raw,
+            raw: envelope.payload,
             manifest,
-            signature,
+            signature: envelope.signature_b64,
+            key_id: envelope.key_id,
         })
     }
 

@@ -153,10 +153,33 @@ fn serve(mut stream: TcpStream, handler: &Handler, index: usize) {
 
 struct Feed {
     _root: tempfile::TempDir,
+    keys: KeyPair,
+    /// Decoded manifest payload (the bytes sealed inside the envelope).
+    body: Vec<u8>,
+    /// manifest.json as served: the v3 unified envelope text.
     manifest: Vec<u8>,
-    signature: Vec<u8>,
     spec: String,
     payload: Vec<u8>,
+}
+
+fn sealed_envelope(keys: &KeyPair, body: &[u8]) -> Vec<u8> {
+    relayup_core::envelope::serialize_envelope(body, &keys.sign_bytes(body), None)
+        .unwrap()
+        .into_bytes()
+}
+
+/// Envelope text with hand-written b64 spellings (for negative tests that
+/// bypass the canonical serializer).
+fn raw_envelope(payload_b64: &str, signature_b64: &str, key_id: Option<&str>) -> Vec<u8> {
+    let mut value = json!({
+        "relayup": 1,
+        "payload_b64": payload_b64,
+        "signature_b64": signature_b64,
+    });
+    if let Some(key_id) = key_id {
+        value["key_id"] = json!(key_id);
+    }
+    value.to_string().into_bytes()
 }
 
 fn build_feed(payload: &[u8], extra_artifact: serde_json::Value) -> Feed {
@@ -188,8 +211,6 @@ fn build_feed_with(
         "build": 2,
         "channel": "stable",
         "rollout": 100,
-        "key_id": "test-key",
-        "signature_url": "manifest.sig",
         "artifact": artifact
     });
     if let Some(extra) = extra_manifest.as_object() {
@@ -197,13 +218,15 @@ fn build_feed_with(
             manifest_value[key] = value.clone();
         }
     }
-    let manifest = serde_json::to_vec_pretty(&manifest_value).unwrap();
-    let signature = keys.sign_bytes(&manifest).into_bytes();
+    let body = serde_json::to_vec_pretty(&manifest_value).unwrap();
+    let manifest = sealed_envelope(&keys, &body);
+    let spec = format!("test-key={}", keys.public_key_base64());
     Feed {
         _root: root,
+        keys,
+        body,
         manifest,
-        signature,
-        spec: format!("test-key={}", keys.public_key_base64()),
+        spec,
         payload: payload.to_vec(),
     }
 }
@@ -286,11 +309,6 @@ fn route_feed(feed: Arc<Feed>) -> Handler {
             declared_len: None,
             body: feed.manifest.clone(),
         },
-        "/feed/manifest.sig" => Response {
-            status: 200,
-            declared_len: None,
-            body: feed.signature.clone(),
-        },
         "/feed/payload.bin" | "/feed/mirror.bin" => Response {
             status: 200,
             declared_len: None,
@@ -330,11 +348,6 @@ fn http_artifact_url_with_chinese_path() {
             status: 200,
             declared_len: None,
             body: route.manifest.clone(),
-        },
-        "/feed/manifest.sig" => Response {
-            status: 200,
-            declared_len: None,
-            body: route.signature.clone(),
         },
         "/feed/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/%E8%BD%BD%E8%8D%B7.bin" => Response {
             status: 200,
@@ -583,42 +596,123 @@ fn http_manifest_body_read_failure_is_retried() {
 }
 
 #[test]
-fn http_signature_body_read_failure_is_retried() {
-    let payload = b"signature retry".to_vec();
-    let feed = Arc::new(build_feed(&payload, json!({})));
-    let hits = Arc::new(AtomicUsize::new(0));
-    let feed_route = route_feed(Arc::clone(&feed));
-    let source = Arc::clone(&feed);
-    let counter = Arc::clone(&hits);
-    let handler: Handler = Arc::new(move |index, path, range| {
-        if path == "/feed/manifest.sig" {
-            let hit = counter.fetch_add(1, Ordering::SeqCst);
-            let full = source.signature.clone();
-            if hit == 0 {
-                let half = full.len() / 2;
-                return Response {
-                    status: 200,
-                    declared_len: Some(full.len()),
-                    body: full[..half].to_vec(),
-                };
-            }
-            return Response {
-                status: 200,
-                declared_len: None,
-                body: full,
-            };
-        }
-        feed_route(index, path, range)
-    });
-    let server = TestServer::start(handler);
+fn http_bare_manifest_feed_is_rejected_as_not_an_envelope() {
+    // v3 fail-closed: a feed still publishing the bare manifest (no envelope)
+    // must be rejected with Unsupported, not parsed.
+    let payload = b"payload".to_vec();
+    let mut feed = build_feed(&payload, json!({}));
+    feed.manifest = feed.body.clone();
+    let feed = Arc::new(feed);
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
     let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(
+        error.message.contains("relayup"),
+        "{}",
+        error.message
+    );
+}
 
-    let started = Instant::now();
-    let checked = manager.check("1.0.0", 1).unwrap();
-    let elapsed = started.elapsed();
-    assert!(checked.checked.is_some());
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert!(elapsed >= Duration::from_millis(490), "elapsed {elapsed:?}");
+#[test]
+fn http_envelope_with_wrong_version_is_rejected() {
+    let payload = b"payload".to_vec();
+    let mut feed = build_feed(&payload, json!({}));
+    let body_b64 = relayup_core::envelope::canonical_base64_encode(&feed.body);
+    let root: serde_json::Value = serde_json::from_slice(&feed.manifest).unwrap();
+    let sig_b64 = root["signature_b64"].as_str().unwrap().to_string();
+    feed.manifest = json!({
+        "relayup": 2,
+        "payload_b64": body_b64,
+        "signature_b64": sig_b64,
+    })
+    .to_string()
+    .into_bytes();
+    let feed = Arc::new(feed);
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+}
+
+#[test]
+fn http_envelope_signed_by_an_unknown_key_is_rejected() {
+    let payload = b"foreign signature".to_vec();
+    let mut feed = build_feed(&payload, json!({}));
+    let foreign = KeyPair::generate();
+    feed.manifest = sealed_envelope(&foreign, &feed.body);
+    let feed = Arc::new(feed);
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::SignatureInvalid);
+}
+
+#[test]
+fn http_envelope_declaring_an_unknown_key_id_fails_closed() {
+    // Even when the signature matches the trusted key, a declared key_id the
+    // keyring does not know must fail closed.
+    let payload = b"declared key id".to_vec();
+    let mut feed = build_feed(&payload, json!({}));
+    feed.manifest = relayup_core::envelope::serialize_envelope(
+        &feed.body,
+        &feed.keys.sign_bytes(&feed.body),
+        Some("unknown-key"),
+    )
+    .unwrap()
+    .into_bytes();
+    let feed = Arc::new(feed);
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::SignatureInvalid);
+    assert!(error.message.contains("not trusted"), "{}", error.message);
+}
+
+#[test]
+fn http_envelope_declaring_a_trusted_key_id_is_accepted() {
+    let payload = b"pinned key id".to_vec();
+    let mut feed = build_feed(&payload, json!({}));
+    feed.manifest = relayup_core::envelope::serialize_envelope(
+        &feed.body,
+        &feed.keys.sign_bytes(&feed.body),
+        Some("test-key"),
+    )
+    .unwrap()
+    .into_bytes();
+    let feed = Arc::new(feed);
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    assert_eq!(checked.key_id, "test-key");
+    assert_eq!(checked.bundle.raw, feed.body);
+    assert!(checked.bundle.key_id == "test-key");
+}
+
+#[test]
+fn http_envelope_with_non_canonical_base64_is_rejected() {
+    // Unpadded payload_b64 spelling must fail closed even when the payload
+    // itself is intact.
+    let payload = b"payload".to_vec();
+    let feed = build_feed(&payload, json!({}));
+    let padded = relayup_core::envelope::canonical_base64_encode(&feed.body);
+    let unpadded = padded.trim_end_matches('=').to_string();
+    let mut root: serde_json::Value = serde_json::from_slice(&feed.manifest).unwrap();
+    root["payload_b64"] = json!(unpadded);
+    let feed = Arc::new(Feed {
+        _root: tempfile::tempdir().unwrap(),
+        keys: feed.keys,
+        body: feed.body,
+        manifest: root.to_string().into_bytes(),
+        spec: feed.spec,
+        payload,
+    });
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let error = manager.check("1.0.0", 1).unwrap_err();
+    // Mirrors the C++ reference: an unpadded spelling fails in base64_decode
+    // (SignatureInvalid) before the canonical re-encode comparison runs.
+    assert_eq!(error.code, ErrorCode::SignatureInvalid);
 }
 
 #[test]
@@ -853,9 +947,15 @@ fn minimum_os_blocks_updates_on_older_systems() {
 
 #[test]
 fn http_feed_requires_a_trusted_signature() {
+    // A signature that is not 64 canonical Ed25519 bytes must fail closed at
+    // envelope parse time, before any keyring lookup.
     let payload = b"payload".to_vec();
     let mut feed = build_feed(&payload, json!({}));
-    feed.signature = b"bm90IGEgc2lnbmF0dXJl".to_vec();
+    feed.manifest = raw_envelope(
+        &relayup_core::envelope::canonical_base64_encode(&feed.body),
+        "bm90IGEgc2lnbmF0dXJl",
+        None,
+    );
     let feed = Arc::new(feed);
     let server = TestServer::start(route_feed(Arc::clone(&feed)));
     let (manager, _work) = manager(&server, &feed);
@@ -1039,9 +1139,11 @@ fn http_delta_failure_uses_the_artifact_mirror() {
 fn http_manifest_over_the_size_limit_is_rejected_before_parsing() {
     let feed = Arc::new(build_feed(b"payload", json!({})));
     let feed_route = route_feed(Arc::clone(&feed));
-    let limit = relayup_core::fsutil::MAX_MANIFEST_BYTES;
+    // v3: the manifest URL carries the unified envelope, capped by the
+    // envelope limit (C++ kMaxEnvelopeBytes).
+    let limit = relayup_core::envelope::MAX_ENVELOPE_BYTES;
     let handler: Handler = Arc::new(move |index, path, range| match path {
-        // 声明一个超限长度即可，无需真的传输 8 MiB。
+        // 声明一个超限长度即可，无需真的传输 16 MiB。
         "/feed/manifest.json" => Response {
             status: 200,
             declared_len: Some((limit as usize) + 1),
@@ -1067,13 +1169,20 @@ fn http_manifest_with_deep_json_nesting_is_rejected() {
     for _ in 0..(relayup_core::manifest::MAX_JSON_DEPTH + 8) {
         deep.push(']');
     }
-    let deep = deep.into_bytes();
-    let n = deep.len();
+    // v3: the deep document rides inside the envelope payload, so the depth
+    // guard fires when the manifest body is parsed.
+    let signature = relayup_core::envelope::canonical_base64_encode(&[0u8; 64]);
+    let served = raw_envelope(
+        &relayup_core::envelope::canonical_base64_encode(deep.as_bytes()),
+        &signature,
+        None,
+    );
+    let n = served.len();
     let handler: Handler = Arc::new(move |index, path, range| match path {
         "/feed/manifest.json" => Response {
             status: 200,
             declared_len: Some(n),
-            body: deep.clone(),
+            body: served.clone(),
         },
         _ => feed_route(index, path, range),
     });

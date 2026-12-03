@@ -6,7 +6,7 @@ use relayup_cli::common::{
 use relayup_core::error::{Error, ErrorCode, Result};
 use relayup_core::journal::{self, Journal};
 use relayup_core::lock::InstanceLock;
-use relayup_core::manifest::{InstallMode, Manifest};
+use relayup_core::manifest::InstallMode;
 use relayup_core::scheduler::AutoCheckScheduler;
 use relayup_core::signature::{KeyPair, Keyring};
 use std::fs;
@@ -31,7 +31,8 @@ enum Command {
         #[arg(long)]
         id: Option<String>,
     },
-    /// Sign the exact bytes of a manifest with a release secret key.
+    /// Sign the exact bytes of a file with a release secret key (detached
+    /// raw-byte signing; feeds use `seal` instead).
     Sign {
         #[arg(long)]
         key: PathBuf,
@@ -41,7 +42,21 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Verify a detached manifest signature.
+    /// Seal a manifest payload file into a v3 unified envelope.
+    Seal {
+        #[arg(long)]
+        key: PathBuf,
+        /// Manifest payload file whose exact bytes become the envelope payload.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional declared key id; omitted from the envelope when not given.
+        #[arg(long)]
+        key_id: Option<String>,
+        /// Output envelope path; defaults to stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Verify a detached raw-byte signature over a message file.
     Verify {
         #[arg(long = "public-key", required = true)]
         public_keys: Vec<String>,
@@ -147,6 +162,12 @@ fn run() -> Result<()> {
     match cli.command {
         Command::Keygen { out, id } => keygen(&out, id.as_deref()),
         Command::Sign { key, input, output } => sign(&key, &input, output.as_deref()),
+        Command::Seal {
+            key,
+            input,
+            key_id,
+            output,
+        } => seal(&key, &input, key_id.as_deref(), output.as_deref()),
         Command::Verify {
             public_keys,
             input,
@@ -234,9 +255,10 @@ fn sign(key: &Path, input: &Path, output: Option<&Path>) -> Result<()> {
 fn verify(public_keys: &[String], input: &Path, signature: &Path) -> Result<()> {
     let message = fs::read(input)?;
     let signature = fs::read_to_string(signature)?;
-    let manifest = Manifest::parse(&message)?;
     let keyring = Keyring::from_specs(public_keys)?;
-    let used = keyring.verify_manifest(&message, &signature, manifest.signature_key_id())?;
+    // Detached raw-byte verification: the declared key id only ever comes
+    // from an envelope, so this path verifies against any trusted key.
+    let used = keyring.verify_manifest(&message, &signature, None)?;
     println!(
         "{}",
         serde_json::json!({
@@ -244,6 +266,31 @@ fn verify(public_keys: &[String], input: &Path, signature: &Path) -> Result<()> 
             "key_id": used,
         })
     );
+    Ok(())
+}
+
+/// Mirrors the C++ `relayup sign seal`: sign the payload file's exact bytes
+/// and emit the v3 unified envelope. The key_id field is included only when
+/// explicitly requested; an unsealed envelope omits it so every trusted public
+/// key that matches the signature is accepted.
+fn seal(key: &Path, input: &Path, key_id: Option<&str>, output: Option<&Path>) -> Result<()> {
+    let pair = KeyPair::from_secret_base64(&fs::read_to_string(key)?)?;
+    let payload = fs::read(input)?;
+    let signature = pair.sign_bytes(&payload);
+    let envelope = relayup_core::envelope::serialize_envelope(&payload, &signature, key_id)?;
+    match output {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(path, format!("{envelope}\n"))?;
+            println!("envelope_file={}", path.display());
+        }
+        None => println!("{envelope}"),
+    }
+    println!("key_id={}", pair.key_id());
     Ok(())
 }
 
@@ -348,12 +395,11 @@ fn update(
     if let Some(socket) = helper_socket {
         let (journal, journal_path) = manager.prepare_handoff(&staged, &apply_policy)?;
         let request = relayup_core::helper::HelperRequest {
-            protocol: relayup_core::helper::HELPER_PROTOCOL,
-            update_id: journal.update_id.clone(),
-            journal_path: journal_path.clone(),
+            journal: journal.clone(),
             payload_path: staged.payload.clone(),
         };
-        relayup_core::helper::request(socket, &request)?;
+        let applied = relayup_core::helper::request(socket, &request)?;
+        relayup_core::journal::write(&applied, &journal_path)?;
         if wait {
             let journal = wait_for_terminal_journal(
                 &journal_path,

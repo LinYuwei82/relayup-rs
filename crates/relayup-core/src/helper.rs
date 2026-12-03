@@ -8,10 +8,48 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const HELPER_PROTOCOL: u32 = 2;
+pub const HELPER_PROTOCOL: u32 = 3;
 pub const HELPER_CONFIG_SCHEMA: u32 = 1;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// Frame cap mirroring the C++ helper's `kMaxMessage`.
+const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+
+/// Frames on the helper socket/pipe are a big-endian uint32 length followed
+/// by the canonical JSON message, exactly like the C++ reference helper.
+fn encode_frame(text: &str) -> Vec<u8> {
+    let mut out = (text.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+fn decode_frame_size(bytes: &[u8; 4]) -> Result<u32> {
+    let size = u32::from_be_bytes(*bytes);
+    if !(2..=MAX_FRAME_BYTES).contains(&size) {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            format!("helper frame length {size} is out of range"),
+        ));
+    }
+    Ok(size)
+}
+
+fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<String> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header)?;
+    let size = decode_frame_size(&header)? as usize;
+    let mut body = vec![0u8; size];
+    reader.read_exact(&mut body)?;
+    String::from_utf8(body).map_err(|_| {
+        Error::new(ErrorCode::InvalidState, "helper", "helper frame is not UTF-8")
+    })
+}
+
+fn write_frame<W: std::io::Write>(writer: &mut W, text: &str) -> Result<()> {
+    writer.write_all(&encode_frame(text))?;
+    writer.flush()?;
+    Ok(())
+}
 
 /// Trusted helper configuration. In a real deployment this file is owned by
 /// root/Administrator and is never derived from a journal or a client request.
@@ -212,27 +250,195 @@ impl HelperConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One helper request: the full journal plus the staged payload path. The
+/// C++ v3 wire embeds the journal (`update`) instead of a path reference, so
+/// the helper never depends on client-readable files.
+#[derive(Debug, Clone)]
 pub struct HelperRequest {
-    #[serde(default = "default_protocol")]
-    pub protocol: u32,
-    pub update_id: String,
-    pub journal_path: PathBuf,
+    pub journal: Journal,
     pub payload_path: PathBuf,
 }
 
-fn default_protocol() -> u32 {
-    HELPER_PROTOCOL
+/// Serializes a helper v3 request exactly like the C++ reference
+/// `helper_request_json`: canonical sorted-key JSON with a trailing newline.
+pub fn helper_request_json(request: &HelperRequest) -> Result<String> {
+    let update = serde_json::to_value(&request.journal)
+        .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
+    let mut root = serde_json::Map::new();
+    root.insert("relayup".into(), serde_json::json!(HELPER_PROTOCOL));
+    root.insert("action".into(), serde_json::json!("apply"));
+    root.insert("update".into(), update);
+    root.insert(
+        "payload".into(),
+        serde_json::json!(request.payload_path.to_string_lossy()),
+    );
+    Ok(crate::wire::dump(&serde_json::Value::Object(root), 0))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HelperResponse {
-    pub protocol: u32,
-    pub ok: bool,
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub journal: Option<Journal>,
+/// Parses a helper v3 request, mirroring the C++ `parse_helper_request`
+/// failure taxonomy: foreign versions are Unsupported, a non-apply action or
+/// bad payload reference is InvalidState, a missing/broken update block is an
+/// InvalidJournal.
+pub fn parse_helper_request(text: &str) -> Result<HelperRequest> {
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                format!("助手请求不是合法 JSON: {error}"),
+            )
+        })?;
+    let object = root.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            "助手请求不是 JSON 对象",
+        )
+    })?;
+    if object.get("relayup").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(HELPER_PROTOCOL))
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "helper",
+            "助手协议版本不匹配",
+        ));
+    }
+    if object.get("action").and_then(serde_json::Value::as_str) != Some("apply") {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            "助手只接受 apply 动作",
+        ));
+    }
+    let update = object.get("update").ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidJournal,
+            "helper",
+            "助手请求缺少 update 对象",
+        )
+    })?;
+    let journal = journal::parse(
+        serde_json::to_vec(update)
+            .map_err(|error| Error::new(ErrorCode::InvalidJournal, "helper", error.to_string()))?
+            .as_slice(),
+    )?;
+    let payload = object
+        .get("payload")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let payload_path = Path::new(payload);
+    if payload.is_empty() || !payload_path.is_absolute() {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            "payload 引用必须是绝对路径",
+        ));
+    }
+    Ok(HelperRequest {
+        journal,
+        payload_path: payload_path.to_path_buf(),
+    })
+}
+
+/// Serializes a helper v3 reply exactly like the C++ reference
+/// `helper_reply_json`.
+pub fn helper_reply_json(ok: bool, code: &str, message: &str) -> String {
+    let mut root = serde_json::Map::new();
+    root.insert("relayup".into(), serde_json::json!(HELPER_PROTOCOL));
+    root.insert("ok".into(), serde_json::json!(ok));
+    root.insert("code".into(), serde_json::json!(code));
+    root.insert("message".into(), serde_json::json!(message));
+    crate::wire::dump(&serde_json::Value::Object(root), 0)
+}
+
+/// Serializes a helper v3 reply with the Rust client's terminal-state
+/// extension: the applied journal is embedded under `journal` so the client
+/// can advance its own journal file. The C++ helper and C++ clients ignore
+/// unknown reply members, and replies sealed without a journal stay
+/// byte-identical to the reference `helper_reply_json`.
+pub fn helper_reply_json_with_journal(
+    ok: bool,
+    code: &str,
+    message: &str,
+    final_journal: Option<&Journal>,
+) -> String {
+    let mut root = serde_json::Map::new();
+    root.insert("relayup".into(), serde_json::json!(HELPER_PROTOCOL));
+    root.insert("ok".into(), serde_json::json!(ok));
+    root.insert("code".into(), serde_json::json!(code));
+    root.insert("message".into(), serde_json::json!(message));
+    if let Some(journal) = final_journal {
+        match serde_json::to_value(journal) {
+            Ok(value) => root.insert("journal".into(), value),
+            Err(error) => root.insert("message".into(), serde_json::json!(format!(
+                "{message}; cannot serialize the applied journal: {error}"
+            ))),
+        };
+    }
+    crate::wire::dump(&serde_json::Value::Object(root), 0)
+}
+
+/// Parses a helper v3 reply, failing closed on a foreign protocol version.
+/// An `ok` reply may carry the applied journal (see
+/// [`helper_reply_json_with_journal`]).
+fn parse_helper_reply(text: &str) -> Result<Option<Journal>> {
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                "helper",
+                format!("助手响应不是 JSON 对象: {error}"),
+            )
+        })?;
+    let object = root.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "helper",
+            "助手响应不是 JSON 对象",
+        )
+    })?;
+    if object.get("relayup").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(HELPER_PROTOCOL))
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "helper",
+            "助手响应协议版本不匹配",
+        ));
+    }
+    let ok = object
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !ok {
+        let message = object
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            if message.is_empty() {
+                "helper rejected the request".to_string()
+            } else {
+                format!("helper rejected: {message}")
+            },
+        ));
+    }
+    object
+        .get("journal")
+        .filter(|value| value.is_object())
+        .map(|value| {
+            journal::parse(
+                serde_json::to_vec(value).map_err(|error| {
+                    Error::new(ErrorCode::InvalidJournal, "helper", error.to_string())
+                })?
+                .as_slice(),
+            )
+        })
+        .transpose()
 }
 
 /// Runs the helper accept loop. Unix listens on a socket, Windows on a named
@@ -262,22 +468,10 @@ pub fn request(socket: &Path, request: &HelperRequest) -> Result<Journal> {
 /// Validates a helper request against the protected config, copies the payload
 /// into the protected staging area and applies the journal. Transport
 /// independent: the Unix socket and the Windows named pipe share this path.
+/// The applied journal lives under the helper's own work root (like the C++
+/// helper's handoff file), never at a client-supplied path.
 fn execute(config: &HelperConfig, request: &HelperRequest) -> Result<Journal> {
-    if request.protocol != HELPER_PROTOCOL {
-        return Err(Error::new(
-            ErrorCode::InvalidState,
-            "helper",
-            format!("unsupported helper protocol {}", request.protocol),
-        ));
-    }
-    let journal = journal::read(&request.journal_path)?;
-    if journal.update_id != request.update_id {
-        return Err(Error::new(
-            ErrorCode::InvalidJournal,
-            "helper",
-            "helper request update_id does not match the journal",
-        ));
-    }
+    let journal = &request.journal;
     if journal.product != config.product {
         return Err(Error::new(
             ErrorCode::InvalidJournal,
@@ -285,9 +479,11 @@ fn execute(config: &HelperConfig, request: &HelperRequest) -> Result<Journal> {
             "helper request product does not match the protected config",
         ));
     }
-    copy_payload(config, &journal, &request.payload_path)?;
+    copy_payload(config, journal, &request.payload_path)?;
     let policy = config.policy();
-    crate::transaction::apply_journal(&request.journal_path, &policy)
+    let handoff = journal::journal_path(&config.work_root, &journal.update_id);
+    journal::write(journal, &handoff)?;
+    crate::transaction::apply_journal(&handoff, &policy)
 }
 
 fn copy_payload(config: &HelperConfig, journal: &Journal, source: &Path) -> Result<()> {
@@ -350,7 +546,6 @@ fn copy_payload(config: &HelperConfig, journal: &Journal, source: &Path) -> Resu
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -401,21 +596,13 @@ mod platform {
                     format!("cannot verify peer credentials: {error}"),
                 )),
             };
-            let payload = match response {
-                Ok(journal) => HelperResponse {
-                    protocol: HELPER_PROTOCOL,
-                    ok: true,
-                    message: "applied".to_string(),
-                    journal: Some(journal),
-                },
-                Err(error) => HelperResponse {
-                    protocol: HELPER_PROTOCOL,
-                    ok: false,
-                    message: error.to_string(),
-                    journal: None,
-                },
+            let reply = match response {
+                Ok(applied) => {
+                    helper_reply_json_with_journal(true, "None", "applied", Some(&applied))
+                }
+                Err(error) => helper_reply_json(false, error.code.as_str(), &error.message),
             };
-            let _ = write_line(&mut stream, &payload);
+            let _ = write_frame(&mut stream, &reply);
         }
         Ok(())
     }
@@ -423,26 +610,11 @@ mod platform {
     fn handle_connection(stream: &mut UnixStream, config: &HelperConfig) -> Result<Journal> {
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        let mut line = String::new();
-        BufReader::new(stream.try_clone()?)
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_line(&mut line)?;
-        if line.len() > MAX_REQUEST_BYTES {
-            return Err(Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                "helper request is too large",
-            ));
-        }
-        let request: HelperRequest = serde_json::from_str(line.trim()).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                format!("invalid helper request: {error}"),
-            )
-        })?;
+        let text = read_frame(stream)?;
+        let request = parse_helper_request(&text)?;
         execute(config, &request)
     }
+
 
     pub fn request(socket: &Path, request: &HelperRequest) -> Result<Journal> {
         let mut stream = UnixStream::connect(socket).map_err(|error| {
@@ -454,52 +626,11 @@ mod platform {
         })?;
         stream.set_read_timeout(Some(Duration::from_secs(120)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-        let bytes = serde_json::to_vec(request)
-            .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
-        stream.write_all(&bytes)?;
-        stream.write_all(b"\n")?;
-        stream.flush()?;
-        let mut line = String::new();
-        BufReader::new(stream)
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_line(&mut line)?;
-        if line.len() > MAX_REQUEST_BYTES {
-            return Err(Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                "helper response is too large",
-            ));
-        }
-        let response: HelperResponse = serde_json::from_str(line.trim()).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                format!("invalid helper response: {error}"),
-            )
-        })?;
-        if !response.ok {
-            return Err(Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                response.message,
-            ));
-        }
-        response.journal.ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                "helper response is missing the journal",
-            )
-        })
-    }
-
-    fn write_line(stream: &mut UnixStream, response: &HelperResponse) -> Result<()> {
-        let bytes = serde_json::to_vec(response)
-            .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
-        stream.write_all(&bytes)?;
-        stream.write_all(b"\n")?;
-        stream.flush()?;
-        Ok(())
+        write_frame(&mut stream, &helper_request_json(request)?)?;
+        let text = read_frame(&mut stream)?;
+        // A C++ helper reply carries no journal; the request journal is the
+        // best available view of the applied update then.
+        Ok(parse_helper_reply(&text)?.unwrap_or_else(|| request.journal.clone()))
     }
 
     #[cfg(target_os = "macos")]
@@ -695,20 +826,12 @@ mod platform {
                 Err(error) => Err(error),
             };
             let payload = match response {
-                Ok(journal) => HelperResponse {
-                    protocol: HELPER_PROTOCOL,
-                    ok: true,
-                    message: "applied".to_string(),
-                    journal: Some(journal),
-                },
-                Err(error) => HelperResponse {
-                    protocol: HELPER_PROTOCOL,
-                    ok: false,
-                    message: error.to_string(),
-                    journal: None,
-                },
+                Ok(applied) => {
+                    helper_reply_json_with_journal(true, "None", "applied", Some(&applied))
+                }
+                Err(error) => helper_reply_json(false, error.code.as_str(), &error.message),
             };
-            let _ = write_line(pipe, &payload);
+            let _ = write_all(pipe, &encode_frame(&payload));
             unsafe {
                 // Wait until the client has consumed the response: a plain
                 // DisconnectNamedPipe discards unread bytes and the client
@@ -746,14 +869,8 @@ mod platform {
     }
 
     fn handle_pipe(pipe: HANDLE, config: &HelperConfig) -> Result<Journal> {
-        let line = read_line(pipe, SERVER_READ_TIMEOUT)?;
-        let request: HelperRequest = serde_json::from_str(line.trim()).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                format!("invalid helper request: {error}"),
-            )
-        })?;
+        let text = read_frame_pipe(pipe, SERVER_READ_TIMEOUT)?;
+        let request = parse_helper_request(&text)?;
         execute(config, &request)
     }
 
@@ -792,39 +909,11 @@ mod platform {
     }
 
     fn request_on_pipe(pipe: HANDLE, request: &HelperRequest) -> Result<Journal> {
-        let bytes = serde_json::to_vec(request)
-            .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
-        write_all(pipe, &bytes)?;
-        write_all(pipe, b"\n")?;
-        let line = read_line(pipe, CLIENT_READ_TIMEOUT)?;
-        let response: HelperResponse = serde_json::from_str(line.trim()).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                format!("invalid helper response: {error}"),
-            )
-        })?;
-        if !response.ok {
-            return Err(Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                response.message,
-            ));
-        }
-        response.journal.ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                "helper response is missing the journal",
-            )
-        })
-    }
-
-    fn write_line(pipe: HANDLE, response: &HelperResponse) -> Result<()> {
-        let bytes = serde_json::to_vec(response)
-            .map_err(|error| Error::new(ErrorCode::Internal, "helper", error.to_string()))?;
-        write_all(pipe, &bytes)?;
-        write_all(pipe, b"\n")
+        write_all(pipe, &encode_frame(&helper_request_json(request)?))?;
+        let text = read_frame_pipe(pipe, CLIENT_READ_TIMEOUT)?;
+        // A C++ helper reply carries no journal; the request journal is the
+        // best available view of the applied update then.
+        Ok(parse_helper_reply(&text)?.unwrap_or_else(|| request.journal.clone()))
     }
 
     fn write_all(pipe: HANDLE, bytes: &[u8]) -> Result<()> {
@@ -857,10 +946,24 @@ mod platform {
 
     /// Reads one newline-delimited message. Pipes have no read timeout, so the
     /// caller's deadline is enforced by polling PeekNamedPipe before reading.
-    fn read_line(pipe: HANDLE, timeout: Duration) -> Result<String> {
+    /// Reads a big-endian uint32 length prefix and exactly that many body
+    /// bytes, matching the C++ helper framing. Pipes have no read timeout, so
+    /// the deadline is enforced by polling PeekNamedPipe between reads.
+    fn read_frame_pipe(pipe: HANDLE, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
-        let mut buffer = Vec::new();
-        loop {
+        let mut header = [0u8; 4];
+        read_exact_pipe(pipe, &mut header, deadline)?;
+        let size = decode_frame_size(&header)?;
+        let mut body = vec![0u8; size as usize];
+        read_exact_pipe(pipe, &mut body, deadline)?;
+        String::from_utf8(body).map_err(|_| {
+            Error::new(ErrorCode::InvalidState, "helper", "helper frame is not UTF-8")
+        })
+    }
+
+    fn read_exact_pipe(pipe: HANDLE, buffer: &mut [u8], deadline: Instant) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < buffer.len() {
             let mut available = 0u32;
             let ok = unsafe {
                 PeekNamedPipe(
@@ -886,13 +989,12 @@ mod platform {
                 std::thread::sleep(POLL_INTERVAL);
                 continue;
             }
-            let wanted = available.min(4096) as usize;
-            let mut chunk = vec![0u8; wanted];
+            let wanted = available.min((buffer.len() - offset) as u32) as usize;
             let mut read = 0u32;
             let ok = unsafe {
                 ReadFile(
                     pipe,
-                    chunk.as_mut_ptr(),
+                    buffer[offset..].as_mut_ptr(),
                     wanted as u32,
                     &mut read,
                     std::ptr::null_mut(),
@@ -901,20 +1003,9 @@ mod platform {
             if ok == 0 {
                 return Err(last_error("ReadFile"));
             }
-            for byte in &chunk[..read as usize] {
-                if *byte == b'\n' {
-                    return Ok(String::from_utf8_lossy(&buffer).trim().to_string());
-                }
-                buffer.push(*byte);
-                if buffer.len() > MAX_REQUEST_BYTES {
-                    return Err(Error::new(
-                        ErrorCode::InvalidState,
-                        "helper",
-                        "helper message is too large",
-                    ));
-                }
-            }
+            offset += read as usize;
         }
+        Ok(())
     }
 
     pub fn is_elevated() -> bool {
@@ -1204,35 +1295,44 @@ mod windows_tests {
     }
 
     /// Exercises the named-pipe transport end to end: pipe ACL, client SID
-    /// check, newline framing and the shared request validation path. The
-    /// request uses an unsupported protocol so no journal or payload is needed.
+    /// check, length-prefixed framing and the shared request validation path.
+    /// The journal product does not match the protected config, so the helper
+    /// rejects the request before touching the payload.
     #[test]
-    fn named_pipe_rejects_unsupported_protocol() {
+    fn named_pipe_rejects_a_mismatched_product() {
         let pipe = unique_pipe();
         let config = test_config(pipe.clone());
         std::thread::spawn(move || {
             let _ = serve(&config);
         });
+        let journal = Journal::new(
+            "other-product",
+            "1.0.0",
+            1,
+            "2.0.0",
+            2,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            10,
+            InstallMode::Tree,
+            b"{}",
+            "AAAA",
+            "",
+            "nonce-1",
+        );
         let request = HelperRequest {
-            protocol: 999,
-            update_id: "update-1".to_string(),
-            journal_path: PathBuf::from(r"C:\relayup-test\journal.json"),
+            journal,
             payload_path: PathBuf::from(r"C:\relayup-test\payload"),
         };
         let mut last = String::from("pipe never accepted a connection");
         for _ in 0..200 {
             match platform::request(Path::new(&pipe), &request) {
-                Ok(_) => panic!("helper accepted an unsupported protocol"),
+                Ok(_) => panic!("helper accepted a foreign product"),
                 Err(error) if error.code == ErrorCode::NotFound => {
                     last = error.message;
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => {
-                    assert!(
-                        error.message.contains("unsupported helper protocol"),
-                        "{}",
-                        error.message
-                    );
+                    assert!(error.message.contains("product"), "{}", error.message);
                     return;
                 }
             }
@@ -1320,5 +1420,81 @@ mod unix_tests {
         std::thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn sample_journal() -> Journal {
+        Journal::new(
+            "demo",
+            "1.0.0",
+            1,
+            "2.0.0",
+            2,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            10,
+            InstallMode::Tree,
+            b"{}",
+            "AAAA",
+            "key-1",
+            "nonce-1",
+        )
+    }
+
+    #[test]
+    fn request_with_foreign_protocol_version_is_unsupported() {
+        let error = parse_helper_request(r#"{"relayup":999,"action":"apply"}"#).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(error.message.contains("助手协议版本不匹配"), "{}", error.message);
+    }
+
+    #[test]
+    fn request_roundtrip_carries_the_full_journal() {
+        let request = HelperRequest {
+            journal: sample_journal(),
+            payload_path: PathBuf::from("/tmp/stage/payload"),
+        };
+        let text = helper_request_json(&request).unwrap();
+        let parsed = parse_helper_request(&text).unwrap();
+        assert_eq!(parsed.journal.update_id, request.journal.update_id);
+        assert_eq!(parsed.payload_path, request.payload_path);
+    }
+
+    #[test]
+    fn reply_without_journal_is_byte_identical_to_the_reference() {
+        // C++ protocol_vectors.json expectation (canonical dump, indent 0).
+        assert_eq!(
+            helper_reply_json(true, "None", "applied"),
+            "{\n\"code\": \"None\",\n\"message\": \"applied\",\n\"ok\": true,\n\"relayup\": 3\n}\n"
+        );
+        assert_eq!(
+            helper_reply_json(false, "PermissionDenied", "拒绝"),
+            "{\n\"code\": \"PermissionDenied\",\n\"message\": \"拒绝\",\n\"ok\": false,\n\"relayup\": 3\n}\n"
+        );
+    }
+
+    #[test]
+    fn reply_journal_extension_roundtrips_and_stays_optional() {
+        let plain = helper_reply_json(true, "None", "applied");
+        assert!(parse_helper_reply(&plain).unwrap().is_none());
+        let journal = sample_journal();
+        let sealed =
+            helper_reply_json_with_journal(true, "None", "applied", Some(&journal));
+        // The base members keep their canonical order; journal sorts after it.
+        assert!(sealed.contains("\"journal\": {"));
+        let applied = parse_helper_reply(&sealed).unwrap().unwrap();
+        assert_eq!(applied.update_id, journal.update_id);
+        assert_eq!(applied.state, journal.state);
+    }
+
+    #[test]
+    fn failure_reply_maps_to_helper_rejected() {
+        let text = helper_reply_json(false, "PermissionDenied", "no peer uid");
+        let error = parse_helper_reply(&text).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert!(error.message.contains("helper rejected: no peer uid"), "{}", error.message);
     }
 }

@@ -1,11 +1,11 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::{
     copy_file_limited, copy_tree_limited, read_regular_limited, remove_any, safe_join,
-    MAX_MANIFEST_BYTES,
 };
+use crate::envelope::MAX_ENVELOPE_BYTES;
 use crate::hash::{sha256_file, sha256_tree};
 use crate::manifest::{Artifact, InstallMode, Manifest};
-use crate::provider::{resolve_signature, ManifestBundle, StageLimits, UpdateProvider};
+use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -160,14 +160,18 @@ impl FileProvider {
 impl UpdateProvider for FileProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
         let path = self.root.join("manifest.json");
-        let raw = read_regular_limited(&path, MAX_MANIFEST_BYTES)?;
-        let manifest = Manifest::parse(&raw)?;
+        // manifest.json is the v3 unified envelope; the envelope text is
+        // capped by MAX_ENVELOPE_BYTES and the decoded payload by the
+        // manifest cap inside the parser.
+        let envelope_text = read_regular_limited(&path, MAX_ENVELOPE_BYTES)?;
+        let envelope = crate::envelope::parse_envelope(&envelope_text)?;
+        let manifest = Manifest::parse(&envelope.payload)?;
         manifest.validate()?;
-        let signature = resolve_signature(&self.root, &manifest)?;
         Ok(ManifestBundle {
-            raw,
+            raw: envelope.payload,
             manifest,
-            signature,
+            signature: envelope.signature_b64,
+            key_id: envelope.key_id,
         })
     }
 

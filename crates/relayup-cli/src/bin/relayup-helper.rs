@@ -7,7 +7,7 @@ use std::path::PathBuf;
 #[command(
     name = "relayup-helper",
     version,
-    about = "relayup-rs privileged helper (helper protocol 2)"
+    about = "relayup-rs privileged helper (helper protocol 3)"
 )]
 struct Cli {
     #[command(subcommand)]

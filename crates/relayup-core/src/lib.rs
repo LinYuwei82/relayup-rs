@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod delta;
+pub mod envelope;
 pub mod error;
 pub mod events;
 pub mod failpoint;
@@ -22,6 +23,7 @@ pub mod state;
 pub mod transaction;
 pub mod tree_delta;
 pub mod version;
+pub mod wire;
 
 pub use error::{Error, ErrorCode, Result};
 pub use journal::{Journal, JournalState};

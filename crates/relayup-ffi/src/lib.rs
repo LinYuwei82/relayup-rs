@@ -202,7 +202,7 @@ mod tests {
         fs::create_dir_all(&payload).unwrap();
         fs::write(payload.join("version.txt"), b"2.0.0\n").unwrap();
         let keys = KeyPair::generate();
-        write_signed_manifest(&feed, &keys, &sha256_tree(&payload).unwrap());
+        write_sealed_manifest(&feed, &keys, &sha256_tree(&payload).unwrap());
 
         let work = root.path().join("work");
         let spec = format!("test-key={}", keys.public_key_base64());
@@ -225,7 +225,7 @@ mod tests {
         assert!(value["update_id"].as_str().unwrap().len() == 64);
     }
 
-    fn write_signed_manifest(feed: &Path, keys: &KeyPair, tree_hash: &str) {
+    fn write_sealed_manifest(feed: &Path, keys: &KeyPair, tree_hash: &str) {
         let manifest = serde_json::to_vec_pretty(&serde_json::json!({
             "schema": 1,
             "product": "demo",
@@ -233,8 +233,6 @@ mod tests {
             "build": 2,
             "channel": "stable",
             "rollout": 100,
-            "key_id": "test-key",
-            "signature_url": "manifest.sig",
             "artifact": {
                 "url": "payload",
                 "size": 0,
@@ -243,11 +241,13 @@ mod tests {
             }
         }))
         .unwrap();
-        fs::write(feed.join("manifest.json"), &manifest).unwrap();
-        fs::write(
-            feed.join("manifest.sig"),
-            format!("{}\n", keys.sign_bytes(&manifest)),
+        // v3: manifest.json is the unified envelope sealing the payload.
+        let envelope = relayup_core::envelope::serialize_envelope(
+            &manifest,
+            &keys.sign_bytes(&manifest),
+            None,
         )
         .unwrap();
+        fs::write(feed.join("manifest.json"), format!("{envelope}\n")).unwrap();
     }
 }

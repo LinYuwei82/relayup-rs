@@ -75,6 +75,25 @@ impl Fixture {
         fs::write(self.install.join("version.txt"), format!("{version}\n")).unwrap();
     }
 
+    /// v3：把 payload 写为 manifest.payload.json，再用 relayup seal 产出信封
+    /// manifest.json（签名覆盖 payload 原始字节；不声明 key_id，任一可信公钥可验）。
+    fn seal_manifest(&self, payload: &Value) {
+        fs::write(
+            self.feed.join("manifest.payload.json"),
+            serde_json::to_vec_pretty(payload).unwrap(),
+        )
+        .unwrap();
+        run_ok(Command::new(relayup()).args([
+            "seal",
+            "--key",
+            self.root.join("keys/release.secret").to_str().unwrap(),
+            "--input",
+            self.feed.join("manifest.payload.json").to_str().unwrap(),
+            "--output",
+            self.feed.join("manifest.json").to_str().unwrap(),
+        ]));
+    }
+
     fn publish(&self, version: &str, build: u64) {
         let payload = self.feed.join("payload");
         if payload.exists() {
@@ -91,8 +110,6 @@ impl Fixture {
             "build": build,
             "channel": "stable",
             "rollout": 100,
-            "key_id": "test-key",
-            "signature_url": "manifest.sig",
             "release_notes": format!("demo {version}"),
             "artifact": {
                 "url": "payload",
@@ -101,20 +118,7 @@ impl Fixture {
                 "install_mode": "tree"
             }
         });
-        fs::write(
-            self.feed.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        run_ok(Command::new(relayup()).args([
-            "sign",
-            "--key",
-            self.root.join("keys/release.secret").to_str().unwrap(),
-            "--input",
-            self.feed.join("manifest.json").to_str().unwrap(),
-            "--output",
-            self.feed.join("manifest.sig").to_str().unwrap(),
-        ]));
+        self.seal_manifest(&manifest);
     }
 
     /// 发布一个包含安全相对符号链接的目录树（macOS .app framework 场景）。
@@ -136,8 +140,6 @@ impl Fixture {
             "build": build,
             "channel": "stable",
             "rollout": 100,
-            "key_id": "test-key",
-            "signature_url": "manifest.sig",
             "release_notes": format!("demo {version}"),
             "artifact": {
                 "url": "payload",
@@ -146,20 +148,7 @@ impl Fixture {
                 "install_mode": "tree"
             }
         });
-        fs::write(
-            self.feed.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        run_ok(Command::new(relayup()).args([
-            "sign",
-            "--key",
-            self.root.join("keys/release.secret").to_str().unwrap(),
-            "--input",
-            self.feed.join("manifest.json").to_str().unwrap(),
-            "--output",
-            self.feed.join("manifest.sig").to_str().unwrap(),
-        ]));
+        self.seal_manifest(&manifest);
     }
 
     fn publish_file(&self, version: &str, build: u64) {
@@ -174,8 +163,6 @@ impl Fixture {
             "build": build,
             "channel": "stable",
             "rollout": 100,
-            "key_id": "test-key",
-            "signature_url": "manifest.sig",
             "release_notes": format!("demo {version}"),
             "artifact": {
                 "url": "demo-app",
@@ -184,20 +171,7 @@ impl Fixture {
                 "install_mode": "file"
             }
         });
-        fs::write(
-            self.feed.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        run_ok(Command::new(relayup()).args([
-            "sign",
-            "--key",
-            self.root.join("keys/release.secret").to_str().unwrap(),
-            "--input",
-            self.feed.join("manifest.json").to_str().unwrap(),
-            "--output",
-            self.feed.join("manifest.sig").to_str().unwrap(),
-        ]));
+        self.seal_manifest(&manifest);
     }
 
     fn publish_archive(&self, version: &str, build: u64) {
@@ -232,8 +206,6 @@ impl Fixture {
             "build": build,
             "channel": "stable",
             "rollout": 100,
-            "key_id": "test-key",
-            "signature_url": "manifest.sig",
             "release_notes": format!("demo {version}"),
             "artifact": {
                 "url": "payload.tar.gz",
@@ -244,20 +216,7 @@ impl Fixture {
                 "expanded_size": expanded_size,
             }
         });
-        fs::write(
-            self.feed.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        run_ok(Command::new(relayup()).args([
-            "sign",
-            "--key",
-            self.root.join("keys/release.secret").to_str().unwrap(),
-            "--input",
-            self.feed.join("manifest.json").to_str().unwrap(),
-            "--output",
-            self.feed.join("manifest.sig").to_str().unwrap(),
-        ]));
+        self.seal_manifest(&manifest);
     }
 
     fn publish_file_delta(&self, version: &str, build: u64, from: &[u8], target: &[u8]) {
@@ -270,8 +229,6 @@ impl Fixture {
             "build": build,
             "channel": "stable",
             "rollout": 100,
-            "key_id": "test-key",
-            "signature_url": "manifest.sig",
             "release_notes": format!("demo {version}"),
             "artifact": {
                 "url": "payload-missing",
@@ -287,20 +244,7 @@ impl Fixture {
                 }]
             }
         });
-        fs::write(
-            self.feed.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-        run_ok(Command::new(relayup()).args([
-            "sign",
-            "--key",
-            self.root.join("keys/release.secret").to_str().unwrap(),
-            "--input",
-            self.feed.join("manifest.json").to_str().unwrap(),
-            "--output",
-            self.feed.join("manifest.sig").to_str().unwrap(),
-        ]));
+        self.seal_manifest(&manifest);
     }
 
     fn update(
@@ -1276,8 +1220,6 @@ fn http_feed(fixture: &Fixture, artifact_url: &str) -> (Vec<u8>, Vec<u8>, Vec<u8
         "build": 2,
         "channel": "stable",
         "rollout": 100,
-        "key_id": "test-key",
-        "signature_url": "manifest.sig",
         "artifact": {
             "url": artifact_url,
             "size": payload.len(),
@@ -1285,22 +1227,25 @@ fn http_feed(fixture: &Fixture, artifact_url: &str) -> (Vec<u8>, Vec<u8>, Vec<u8
             "install_mode": "file"
         }
     });
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    let payload_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
     let dir = fixture.root.join("http-feed");
     fs::create_dir_all(&dir).unwrap();
+    let payload_path = dir.join("manifest.payload.json");
+    fs::write(&payload_path, &payload_bytes).unwrap();
     let manifest_path = dir.join("manifest.json");
-    fs::write(&manifest_path, &manifest_bytes).unwrap();
-    let signature_path = dir.join("manifest.sig");
     run_ok(Command::new(relayup()).args([
-        "sign",
+        "seal",
         "--key",
         fixture.root.join("keys/release.secret").to_str().unwrap(),
         "--input",
-        manifest_path.to_str().unwrap(),
+        payload_path.to_str().unwrap(),
         "--output",
-        signature_path.to_str().unwrap(),
+        manifest_path.to_str().unwrap(),
     ]));
-    (manifest_bytes, fs::read(signature_path).unwrap(), payload)
+    let envelope = fs::read(&manifest_path).unwrap();
+    let value: Value = serde_json::from_slice(&envelope).unwrap();
+    let signature = value["signature_b64"].as_str().unwrap().as_bytes().to_vec();
+    (envelope, signature, payload)
 }
 
 fn update_command_with_feed(fixture: &Fixture, feed: &str) -> Command {
@@ -1429,11 +1374,10 @@ fn replaying_an_older_signed_manifest_is_rejected() {
 
     // 构造一份 1.0.0/build 1 的旧签名清单与交接 journal。
     fixture.publish("1.0.0", 1);
-    let raw = fs::read(fixture.feed.join("manifest.json")).unwrap();
-    let signature = fs::read_to_string(fixture.feed.join("manifest.sig"))
-        .unwrap()
-        .trim()
-        .to_string();
+    let raw = fs::read(fixture.feed.join("manifest.payload.json")).unwrap();
+    let envelope: Value =
+        serde_json::from_slice(&fs::read(fixture.feed.join("manifest.json")).unwrap()).unwrap();
+    let signature = envelope["signature_b64"].as_str().unwrap().to_string();
     let manifest = Manifest::parse(&raw).unwrap();
     manifest.validate().unwrap();
     let journal = Journal::new(
@@ -1473,11 +1417,10 @@ fn absolute_http_url_completes_the_full_update_chain() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let artifact_url = format!("{base}/payload");
-    let (manifest, signature, payload) = http_feed(&fixture, &artifact_url);
+    let (manifest, _signature, payload) = http_feed(&fixture, &artifact_url);
 
     let mut routes = HashMap::new();
     routes.insert("/manifest.json".to_string(), manifest);
-    routes.insert("/manifest.sig".to_string(), signature);
     routes.insert("/payload".to_string(), payload.clone());
     let server = HttpServer::start(listener, routes);
 
@@ -1504,11 +1447,10 @@ fn non_localhost_absolute_http_url_is_rejected_before_download() {
     fixture.install_app("1.0.0");
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (manifest, signature, _payload) = http_feed(&fixture, "http://example.com/payload");
+    let (manifest, _signature, _payload) = http_feed(&fixture, "http://example.com/payload");
 
     let mut routes = HashMap::new();
     routes.insert("/manifest.json".to_string(), manifest);
-    routes.insert("/manifest.sig".to_string(), signature);
     let server = HttpServer::start(listener, routes);
 
     let feed = format!("{}/manifest.json", server.base);

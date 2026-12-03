@@ -92,22 +92,25 @@ impl Transaction {
 
     fn verify_binding(&self) -> Result<()> {
         let keyring = Keyring::from_specs(&self.policy.manifest_public_keys)?;
-        let manifest = Manifest::parse(self.journal.manifest_raw.as_bytes())?;
+        let manifest = Manifest::parse(&self.journal.manifest_raw)?;
         manifest.validate()?;
+        // v3: the journal pins the key id recorded at check time (the envelope
+        // declaration was validated then); the manifest body itself must not
+        // carry signature fields.
         let declared = if self.journal.manifest_key_id.is_empty() {
-            manifest.signature_key_id()
+            None
         } else {
             Some(self.journal.manifest_key_id.as_str())
         };
         keyring.verify_manifest(
-            self.journal.manifest_raw.as_bytes(),
+            &self.journal.manifest_raw,
             &self.journal.manifest_signature,
             declared,
         )?;
 
         let expected_id = journal::derive_update_id(
             &self.journal.product,
-            self.journal.manifest_raw.as_bytes(),
+            &self.journal.manifest_raw,
             &self.journal.manifest_signature,
         );
         if expected_id != self.journal.update_id {

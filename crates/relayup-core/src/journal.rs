@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub const JOURNAL_SCHEMA: u32 = 1;
-pub const UPDATE_ID_DOMAIN: &[u8] = b"relayup-rs/update-id/v1";
+pub const JOURNAL_SCHEMA: u32 = 3;
+/// Domain string of the update-id hash. Byte-compatible with the C++
+/// reference implementation (`"relayup-update-v2"` + a NUL separator).
+pub const UPDATE_ID_DOMAIN: &[u8] = b"relayup-update-v2";
 pub const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -58,9 +60,25 @@ pub struct Journal {
     pub to_build: u64,
     pub artifact_sha256: String,
     pub artifact_size: u64,
+    /// Tree-archive rollout fields; empty/zero for plain artifacts. The C++
+    /// reference always writes them, so they serialize even when unset.
+    #[serde(default)]
+    pub archive_sha256: String,
+    #[serde(default)]
+    pub archive_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_expanded_size: Option<u64>,
     pub install_mode: InstallMode,
+    #[serde(rename = "payload_file")]
     pub payload_name: String,
-    pub manifest_raw: String,
+    /// Raw (decoded) manifest payload bytes bound to the signature. Wire
+    /// spelling is the canonical base64 text `manifest_payload_b64`.
+    #[serde(
+        rename = "manifest_payload_b64",
+        serialize_with = "serialize_manifest_payload",
+        deserialize_with = "deserialize_manifest_payload"
+    )]
+    pub manifest_raw: Vec<u8>,
     pub manifest_signature: String,
     pub manifest_key_id: String,
     pub state: JournalState,
@@ -71,6 +89,16 @@ pub struct Journal {
     pub health_passed: bool,
     #[serde(default)]
     pub recovery_count: u32,
+    /// Platform code-signature verdict recorded by the helper/verifier. The
+    /// C++ reference writes all four fields even when empty.
+    #[serde(default)]
+    pub platform_signature_mode: String,
+    #[serde(default)]
+    pub platform_signature_status: String,
+    #[serde(default)]
+    pub platform_signature_code: String,
+    #[serde(default)]
+    pub platform_signature_reason: String,
     /// Filled in by the host when the detached updater dies or the wait times
     /// out; the updater itself never writes this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,6 +115,22 @@ pub struct UpdaterFailure {
 }
 
 pub const STDERR_TAIL_BYTES: u64 = 4096;
+
+fn serialize_manifest_payload<S>(value: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&crate::envelope::canonical_base64_encode(value))
+}
+
+fn deserialize_manifest_payload<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    crate::envelope::canonical_base64_decode(&text, crate::fsutil::MAX_MANIFEST_BYTES)
+        .map_err(serde::de::Error::custom)
+}
 
 impl UpdaterFailure {
     pub fn summary(&self) -> String {
@@ -167,9 +211,12 @@ impl Journal {
             to_build,
             artifact_sha256: artifact_sha256.to_string(),
             artifact_size,
+            archive_sha256: String::new(),
+            archive_size: 0,
+            archive_expanded_size: None,
             install_mode,
             payload_name: "payload".to_string(),
-            manifest_raw: String::from_utf8_lossy(manifest_raw).into_owned(),
+            manifest_raw: manifest_raw.to_vec(),
             manifest_signature: manifest_signature.to_string(),
             manifest_key_id: manifest_key_id.to_string(),
             state: JournalState::Prepared,
@@ -179,6 +226,10 @@ impl Journal {
             child_start_id: String::new(),
             health_passed: false,
             recovery_count: 0,
+            platform_signature_mode: String::new(),
+            platform_signature_status: String::new(),
+            platform_signature_code: String::new(),
+            platform_signature_reason: String::new(),
             updater_failure: None,
         }
     }
@@ -186,9 +237,9 @@ impl Journal {
     pub fn validate_identity(&self) -> Result<()> {
         if self.schema != JOURNAL_SCHEMA {
             return Err(Error::new(
-                ErrorCode::InvalidJournal,
+                ErrorCode::Unsupported,
                 "journal",
-                format!("unsupported journal schema {}", self.schema),
+                format!("only journal schema {JOURNAL_SCHEMA} is supported"),
             ));
         }
         if self.product.trim().is_empty() {
@@ -212,19 +263,19 @@ impl Journal {
                 "journal artifact sha256 is invalid",
             ));
         }
-        if self.manifest_raw.trim().is_empty()
+        if self.manifest_raw.is_empty()
             || self.manifest_signature.trim().is_empty()
             || self.health_nonce.trim().is_empty()
         {
             return Err(Error::new(
                 ErrorCode::InvalidJournal,
                 "journal",
-                "journal is missing manifest binding or health nonce",
+                "v3 updates must bind a signed manifest (journal is missing the manifest payload, signature or health nonce)",
             ));
         }
         let expected = derive_update_id(
             &self.product,
-            self.manifest_raw.as_bytes(),
+            &self.manifest_raw,
             &self.manifest_signature,
         );
         if expected != self.update_id {
@@ -238,25 +289,63 @@ impl Journal {
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec_pretty(self)
-            .map_err(|error| Error::new(ErrorCode::InvalidJournal, "journal", error.to_string()))
+        let value = serde_json::to_value(self)
+            .map_err(|error| Error::new(ErrorCode::InvalidJournal, "journal", error.to_string()))?;
+        Ok(crate::wire::dump(&value, 2).into_bytes())
     }
 }
 
+/// Derives the update id exactly like the C++ reference:
+/// SHA-256 over `"relayup-update-v2"` + NUL + three 64-bit big-endian
+/// length-prefixed domains (product bytes, manifest payload bytes, signature
+/// base64 text bytes), hex-encoded lowercase.
 pub fn derive_update_id(product: &str, manifest_raw: &[u8], signature: &str) -> String {
+    fn update_part(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
     let mut hasher = Sha256::new();
     hasher.update(UPDATE_ID_DOMAIN);
-    hasher.update((product.len() as u64).to_be_bytes());
-    hasher.update(product.as_bytes());
-    hasher.update((manifest_raw.len() as u64).to_be_bytes());
-    hasher.update(manifest_raw);
-    hasher.update((signature.len() as u64).to_be_bytes());
-    hasher.update(signature.as_bytes());
+    hasher.update([0u8]);
+    update_part(&mut hasher, product.as_bytes());
+    update_part(&mut hasher, manifest_raw);
+    update_part(&mut hasher, signature.as_bytes());
     hex::encode(hasher.finalize())
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Journal> {
-    let journal: Journal = serde_json::from_slice(bytes).map_err(|error| {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            format!("invalid journal JSON: {error}"),
+        )
+    })?;
+    if !value.is_object() {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            "journal JSON must be an object",
+        ));
+    }
+    // v2 used the raw-string `manifest_raw` field; v3 must never accept it.
+    if value.get("manifest_raw").is_some() {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            "v3 journals must use manifest_payload_b64; the legacy manifest_raw field is not allowed",
+        ));
+    }
+    if value.get("schema").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(JOURNAL_SCHEMA))
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "journal",
+            format!("only journal schema {JOURNAL_SCHEMA} is supported"),
+        ));
+    }
+    let journal: Journal = serde_json::from_value(value).map_err(|error| {
         Error::new(
             ErrorCode::InvalidJournal,
             "journal",
@@ -351,6 +440,88 @@ mod tests {
         let third = derive_update_id("demo", b"manifest", "other");
         assert_eq!(first, second);
         assert_ne!(first, third);
+    }
+
+    #[test]
+    fn update_id_matches_the_cpp_protocol_vector() {
+        // tests/vectors/protocol_vectors.json helper_requests[0]: the Rust
+        // derivation must be byte-compatible with the C++ reference.
+        assert_eq!(
+            derive_update_id("demo", b"{\"version\":\"1.3.0\"}", "c2ln"),
+            "09bd7941dbab81345f13f0c82d47a9131d9f1bcbd5440a1f319538de1e05744d"
+        );
+    }
+
+    #[test]
+    fn journal_wire_uses_canonical_manifest_payload_b64() {
+        let value: serde_json::Value =
+            serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
+        assert_eq!(value["schema"], serde_json::json!(3));
+        assert_eq!(
+            value["manifest_payload_b64"],
+            serde_json::json!(crate::envelope::canonical_base64_encode(
+                b"{\"product\":\"demo\"}"
+            ))
+        );
+        assert!(value.get("manifest_raw").is_none());
+    }
+
+    #[test]
+    fn rejects_legacy_journal_wire_spellings() {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        let payload = object.remove("manifest_payload_b64").unwrap();
+        object.insert("manifest_raw".to_string(), payload);
+        let error = parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidJournal);
+        assert!(error.message.contains("manifest_raw"), "{}", error.message);
+    }
+
+    #[test]
+    fn rejects_old_journal_schema() {
+        for schema in [1u32, 2, 4] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
+            value["schema"] = serde_json::json!(schema);
+            let error = parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported, "schema {schema}");
+            assert!(
+                error.message.contains("schema 3"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_canonical_manifest_payload_b64() {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
+        value["manifest_payload_b64"] = serde_json::json!("abc");
+        assert!(parse(&serde_json::to_vec(&value).unwrap()).is_err());
+        value["manifest_payload_b64"] = serde_json::json!("eyJ2ZXJzaW9uIjoiMS4zLjAifQ=");
+        assert!(parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn rejects_journal_without_manifest_binding() {
+        let mut journal = sample();
+        journal.manifest_raw = Vec::new();
+        let error = journal.validate_identity().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidJournal);
+        assert!(
+            error.message.contains("signed manifest"),
+            "{}",
+            error.message
+        );
+
+        let mut journal = sample();
+        journal.manifest_signature = "   ".to_string();
+        assert_eq!(
+            journal.validate_identity().unwrap_err().code,
+            ErrorCode::InvalidJournal
+        );
     }
 
     #[test]

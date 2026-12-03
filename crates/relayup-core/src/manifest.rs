@@ -77,12 +77,6 @@ pub struct Manifest {
     pub release_notes: String,
     #[serde(default)]
     pub release_notes_url: String,
-    #[serde(default)]
-    pub key_id: Option<String>,
-    #[serde(default)]
-    pub signature_url: Option<String>,
-    #[serde(default)]
-    pub signature: Option<String>,
     pub artifact: Artifact,
 }
 
@@ -110,19 +104,39 @@ where
 }
 
 impl Manifest {
+    /// Parses the decoded envelope payload (the manifest body itself). v3
+    /// carries the signature in the unified envelope, so a manifest that
+    /// embeds `signature`, `signature_url` or `key_id` at the root is
+    /// rejected outright.
     pub fn parse(raw: &[u8]) -> Result<Self> {
         check_json_depth(raw, MAX_JSON_DEPTH)?;
-        serde_json::from_slice(raw).map_err(|error| {
+        let value: serde_json::Value = serde_json::from_slice(raw).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidManifest,
+                "manifest",
+                format!("invalid manifest JSON: {error}"),
+            )
+        })?;
+        if let Some(object) = value.as_object() {
+            for forbidden in ["signature", "signature_url", "key_id"] {
+                if object.contains_key(forbidden) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidManifest,
+                        "manifest",
+                        format!(
+                            "v3 manifests must not embed the root-level {forbidden} field; the signature lives in the unified envelope"
+                        ),
+                    ));
+                }
+            }
+        }
+        serde_json::from_value(value).map_err(|error| {
             Error::new(
                 ErrorCode::InvalidManifest,
                 "manifest",
                 format!("invalid manifest JSON: {error}"),
             )
         })
-    }
-
-    pub fn signature_key_id(&self) -> Option<&str> {
-        self.key_id.as_deref().filter(|value| !value.is_empty())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -171,48 +185,11 @@ impl Manifest {
                 "too many architecture entries",
             ));
         }
-        if let Some(key_id) = &self.key_id {
-            if key_id.len() > 128 {
-                return Err(Error::new(
-                    ErrorCode::InvalidManifest,
-                    "manifest",
-                    "key_id is too long",
-                ));
-            }
-        }
         if self.release_notes.len() > 1024 * 1024 {
             return Err(Error::new(
                 ErrorCode::InvalidManifest,
                 "manifest",
                 "release notes exceed 1 MiB",
-            ));
-        }
-        if let Some(url) = &self.signature_url {
-            if !url.is_empty() {
-                safe_relative_path(url).map_err(|_| {
-                    Error::new(
-                        ErrorCode::InvalidManifest,
-                        "manifest",
-                        format!("unsafe signature_url: {url}"),
-                    )
-                })?;
-            }
-        }
-        let has_inline = self
-            .signature
-            .as_deref()
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false);
-        let has_url = self
-            .signature_url
-            .as_deref()
-            .map(|value| !value.is_empty())
-            .unwrap_or(false);
-        if !has_inline && !has_url {
-            return Err(Error::new(
-                ErrorCode::InvalidManifest,
-                "manifest",
-                "manifest must declare signature or signature_url",
             ));
         }
         if !is_lower_sha256_hex(&self.artifact.sha256) {
@@ -330,7 +307,6 @@ mod tests {
             "product": "demo",
             "version": "2.0.0",
             "build": 2,
-            "signature_url": "manifest.sig",
             "artifact": {
                 "url": "payload",
                 "size": 0,
@@ -375,14 +351,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_signature_declaration() {
+    fn rejects_embedded_signature_declarations() {
+        // v3 carries the signature in the unified envelope; the manifest body
+        // must not mention any of the legacy detached-signature fields.
+        for forbidden in ["signature", "signature_url", "key_id"] {
+            let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
+            value[forbidden] = serde_json::json!("manifest.sig");
+            let error =
+                Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidManifest, "{forbidden}");
+            assert!(error.message.contains(forbidden), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn keeps_artifact_level_signature_valid() {
+        // artifact.signature (per-artifact bytes signature) remains legal; the
+        // v3 ban only applies to the manifest root.
         let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
-        value.as_object_mut().unwrap().remove("signature_url");
+        value["artifact"]["signature"] = serde_json::json!("c2ln");
         let manifest = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert_eq!(
-            manifest.validate().unwrap_err().code,
-            ErrorCode::InvalidManifest
-        );
+        manifest.validate().unwrap();
     }
 
     #[test]

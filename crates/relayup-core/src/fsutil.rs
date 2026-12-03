@@ -4,10 +4,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+/// Cap on the decoded manifest payload of a v3 unified envelope
+/// (C++ `kMaxManifestBytes`). The envelope text cap lives in
+/// `crate::envelope::MAX_ENVELOPE_BYTES`.
 pub const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
-// 与 C++ relayup 的 kMaxSignatureBytes 对齐：detached 签名在验签前读取，
-// 需要上限但不是 8 KiB（密钥轮换/多签场景可能更大）。
-pub const MAX_SIGNATURE_BYTES: u64 = 64 * 1024;
 
 pub fn remove_any(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {

@@ -145,10 +145,13 @@ impl UpdateManager {
     fn check_inner(&self, current_version: &str, current_build: u64) -> Result<CheckResult> {
         let bundle = self.provider.fetch_manifest()?;
         bundle.manifest.validate()?;
+        // v3 trust model: the envelope's declared key id (absent unless
+        // explicitly sealed) pins verification; a bare-key keyring accepts any
+        // matching signature, unknown declared ids fail closed.
         let key_id = self.keyring.verify_manifest(
             &bundle.raw,
             &bundle.signature,
-            bundle.manifest.signature_key_id(),
+            (!bundle.key_id.is_empty()).then_some(bundle.key_id.as_str()),
         )?;
 
         if bundle.manifest.product != self.product {

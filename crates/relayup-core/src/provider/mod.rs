@@ -1,16 +1,20 @@
 pub mod file;
 pub mod http;
 
-use crate::error::{Error, ErrorCode, Result};
-use crate::fsutil::{read_regular_limited, safe_join, MAX_SIGNATURE_BYTES};
+use crate::error::Result;
 use crate::manifest::{Artifact, Manifest};
 use std::path::{Path, PathBuf};
 
+/// One fetched v3 feed: the unified envelope decoded on the provider side.
+/// `raw` holds the *decoded manifest payload bytes* (the update_id and journal
+/// binding domain), `signature` the canonical signature base64 text and
+/// `key_id` the envelope's optional declared key id (empty when unsealed).
 #[derive(Debug, Clone)]
 pub struct ManifestBundle {
     pub raw: Vec<u8>,
     pub manifest: Manifest,
     pub signature: String,
+    pub key_id: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -29,8 +33,10 @@ impl Default for StageLimits {
 }
 
 /// Provider contract, kept intentionally close to relayup:
-/// - `fetch_manifest` returns the exact manifest bytes plus the resolved
-///   detached signature. Signature verification belongs to the manager.
+/// - `fetch_manifest` reads `manifest.json` as a v3 unified envelope,
+///   parses it and returns the decoded payload bytes, the manifest body and
+///   the canonical signature text. Signature verification belongs to the
+///   manager.
 /// - `stage_artifact` copies/downloads into `staging_root` and verifies
 ///   size/SHA-256. The staged payload is always `staging_root/payload`.
 pub trait UpdateProvider {
@@ -54,44 +60,4 @@ pub trait UpdateProvider {
     ) -> Result<Option<PathBuf>> {
         Ok(None)
     }
-}
-
-pub fn resolve_signature(root: &Path, manifest: &Manifest) -> Result<String> {
-    if let Some(inline) = manifest
-        .signature
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(inline.to_string());
-    }
-    let url = manifest
-        .signature_url
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidManifest,
-                "signature",
-                "manifest does not declare a signature",
-            )
-        })?;
-    let path = safe_join(root, url)?;
-    let bytes = read_regular_limited(&path, MAX_SIGNATURE_BYTES)?;
-    let text = String::from_utf8(bytes).map_err(|error| {
-        Error::new(
-            ErrorCode::SignatureInvalid,
-            "signature",
-            format!("signature file is not UTF-8: {error}"),
-        )
-    })?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(Error::new(
-            ErrorCode::SignatureInvalid,
-            "signature",
-            "signature file is empty",
-        ));
-    }
-    Ok(trimmed.to_string())
 }

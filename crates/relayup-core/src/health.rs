@@ -1,8 +1,7 @@
 use crate::error::{Error, ErrorCode, Result};
-use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-pub const HEALTH_PROTOCOL: u32 = 1;
+pub const HEALTH_PROTOCOL: u32 = 2;
 pub const ENV_ENDPOINT: &str = "RELAYUP_HEALTH_ENDPOINT";
 pub const ENV_UPDATE_ID: &str = "RELAYUP_HEALTH_UPDATE_ID";
 pub const ENV_NONCE: &str = "RELAYUP_HEALTH_NONCE";
@@ -28,47 +27,120 @@ pub struct ExpectedHealth {
     pub pid: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct HealthRequest {
-    protocol: u32,
+/// Builds one health protocol v2 message exactly like the C++ reference
+/// `detail::health_message`: canonical JSON (sorted keys, one member per
+/// line, trailing newline) over `relayup`/`action`/`update_id`/`nonce`/
+/// `build`/`pid`, with `reason` omitted when empty.
+pub fn health_message(
+    action: &str,
+    update_id: &str,
+    nonce: &str,
+    build: u64,
+    pid: u64,
+    reason: &str,
+) -> String {
+    let mut root = serde_json::Map::new();
+    root.insert("relayup".into(), serde_json::json!(HEALTH_PROTOCOL));
+    root.insert("action".into(), serde_json::json!(action));
+    root.insert("update_id".into(), serde_json::json!(update_id));
+    root.insert("nonce".into(), serde_json::json!(nonce));
+    root.insert("build".into(), serde_json::json!(build));
+    root.insert("pid".into(), serde_json::json!(pid));
+    if !reason.is_empty() {
+        root.insert("reason".into(), serde_json::json!(reason));
+    }
+    crate::wire::dump(&serde_json::Value::Object(root), 0)
+}
+
+#[derive(Debug)]
+struct WireMessage {
+    action: String,
     update_id: String,
     nonce: String,
     build: u64,
-    pid: u32,
-    status: String,
-    #[serde(default)]
+    pid: u64,
     reason: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct HealthAck {
-    protocol: u32,
-    ok: bool,
-    #[serde(default)]
-    message: String,
-}
-
-/// Validates one incoming report against the supervised update.
-fn parse_report(line: &str, expected: &ExpectedHealth) -> Result<HealthReport> {
-    if line.len() > 4096 {
+/// Parses one health v2 message, failing closed on a missing or foreign
+/// `relayup` version and on any malformed identity member.
+fn parse_message(text: &str) -> Result<WireMessage> {
+    if text.len() > 8192 {
         return Err(Error::new(
             ErrorCode::InvalidState,
             "health",
-            "health report is too large",
+            "health message is too large",
         ));
     }
-    let request: HealthRequest = serde_json::from_str(line.trim()).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidState,
-            "health",
-            format!("invalid health report: {error}"),
-        )
+    let root: serde_json::Value =
+        serde_json::from_str(text.trim()).map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidState,
+                "health",
+                format!("invalid health message: {error}"),
+            )
+        })?;
+    let object = root.as_object().ok_or_else(|| {
+        Error::new(ErrorCode::InvalidState, "health", "health message is not an object")
     })?;
-    if request.protocol != HEALTH_PROTOCOL
-        || request.update_id != expected.update_id
-        || request.nonce != expected.nonce
-        || request.build != expected.build
-        || request.pid != expected.pid
+    if object.get("relayup").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(HEALTH_PROTOCOL))
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "health",
+            "health message protocol version mismatch",
+        ));
+    }
+    let member = |name: &str| -> Result<String> {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidState,
+                    "health",
+                    format!("health message is missing {name}"),
+                )
+            })
+    };
+    let action = member("action")?;
+    let update_id = member("update_id")?;
+    let nonce = member("nonce")?;
+    let number = |name: &str| -> Result<u64> {
+        object.get(name).and_then(serde_json::Value::as_u64).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidState,
+                "health",
+                format!("health message is missing {name}"),
+            )
+        })
+    };
+    let build = number("build")?;
+    let pid = number("pid")?;
+    let reason = object
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(WireMessage {
+        action,
+        update_id,
+        nonce,
+        build,
+        pid,
+        reason,
+    })
+}
+
+/// Validates one incoming report against the supervised update.
+fn parse_report(text: &str, expected: &ExpectedHealth) -> Result<HealthReport> {
+    let message = parse_message(text)?;
+    if message.update_id != expected.update_id
+        || message.nonce != expected.nonce
+        || message.build != expected.build
+        || message.pid != u64::from(expected.pid)
     {
         return Err(Error::new(
             ErrorCode::InvalidState,
@@ -76,43 +148,134 @@ fn parse_report(line: &str, expected: &ExpectedHealth) -> Result<HealthReport> {
             "health report identity does not match the supervised update",
         ));
     }
-    let status = match request.status.as_str() {
+    let status = match message.action.as_str() {
         "ready" => HealthStatus::Ready,
         "failure" => HealthStatus::Failure,
         other => {
             return Err(Error::new(
                 ErrorCode::InvalidState,
                 "health",
-                format!("unknown health status: {other}"),
+                format!("unknown health action: {other}"),
             ))
         }
     };
     Ok(HealthReport {
         status,
-        reason: request.reason,
+        reason: message.reason,
     })
 }
 
-fn parse_ack(line: &str) -> Result<()> {
-    let ack: HealthAck = serde_json::from_str(line.trim()).map_err(|error| {
-        Error::new(
-            ErrorCode::InvalidState,
-            "health",
-            format!("invalid health ack: {error}"),
-        )
-    })?;
-    if ack.protocol != HEALTH_PROTOCOL || !ack.ok {
+/// Validates the supervisor's ack for the message the child just sent. The
+/// C++ supervisor answers `ack` on success and `reject` (with a reason) on a
+/// mismatched identity.
+fn parse_ack(text: &str, update_id: &str, nonce: &str) -> Result<()> {
+    let message = parse_message(text)?;
+    if message.update_id != update_id || message.nonce != nonce {
         return Err(Error::new(
-            ErrorCode::InvalidState,
+            ErrorCode::SignatureInvalid,
             "health",
-            if ack.message.is_empty() {
-                "health supervisor rejected the report".to_string()
-            } else {
-                format!("health supervisor rejected the report: {}", ack.message)
-            },
+            "health ack identity does not match the report",
         ));
     }
-    Ok(())
+    match message.action.as_str() {
+        "ack" => Ok(()),
+        "reject" => Err(Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            if message.reason.is_empty() {
+                "health supervisor rejected the report".to_string()
+            } else {
+                format!("health supervisor rejected the report: {}", message.reason)
+            },
+        )),
+        other => Err(Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            format!("unknown health ack action: {other}"),
+        )),
+    }
+}
+
+/// Accumulates bytes until they hold exactly one JSON object. The canonical
+/// v2 messages are multi-line, so newline framing no longer delimits them.
+#[derive(Debug, PartialEq, Eq)]
+enum JsonScan {
+    Done,
+    Incomplete,
+    Malformed,
+}
+
+fn scan_json_object(bytes: &[u8]) -> JsonScan {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(_) => JsonScan::Done,
+        Err(error) => {
+            if error.to_string().starts_with("EOF while parsing") {
+                JsonScan::Incomplete
+            } else {
+                JsonScan::Malformed
+            }
+        }
+    }
+}
+
+const MAX_HEALTH_MESSAGE_BYTES: usize = 8192;
+
+/// Reads exactly one canonical JSON message from a byte stream (one message
+/// per connection on both transports).
+fn read_json_stream<R: std::io::Read>(reader: &mut R) -> Result<String> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match scan_json_object(&buffer) {
+            JsonScan::Done => {
+                return String::from_utf8(buffer).map_err(|_| {
+                    Error::new(
+                        ErrorCode::InvalidState,
+                        "health",
+                        "health message is not UTF-8",
+                    )
+                })
+            }
+            JsonScan::Malformed => {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    "health",
+                    "health message is not a single JSON object",
+                ))
+            }
+            JsonScan::Incomplete => {}
+        }
+        if buffer.len() >= MAX_HEALTH_MESSAGE_BYTES {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "health",
+                "health message is too large",
+            ));
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    "health",
+                    "health connection closed before a complete message",
+                ))
+            }
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "health",
+                    "timed out reading the health message",
+                ))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 pub fn handoff_active() -> bool {
@@ -153,24 +316,22 @@ fn report(status: HealthStatus, build: u64, reason: &str) -> Result<bool> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(build);
 
-    let request = HealthRequest {
-        protocol: HEALTH_PROTOCOL,
-        update_id,
-        nonce,
-        build,
-        pid: std::process::id(),
-        status: match status {
-            HealthStatus::Ready => "ready".to_string(),
-            HealthStatus::Failure => "failure".to_string(),
+    let request = health_message(
+        match status {
+            HealthStatus::Ready => "ready",
+            HealthStatus::Failure => "failure",
         },
-        reason: reason.to_string(),
-    };
-    let payload = serde_json::to_vec(&request)
-        .map_err(|error| Error::new(ErrorCode::Internal, "health", error.to_string()))?;
+        &update_id,
+        &nonce,
+        build,
+        u64::from(std::process::id()),
+        reason,
+    );
+    let payload = request.into_bytes();
 
     #[cfg(unix)]
     {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::Write;
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(&endpoint).map_err(|error| {
             Error::new(
@@ -182,16 +343,14 @@ fn report(status: HealthStatus, build: u64, reason: &str) -> Result<bool> {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         stream.write_all(&payload)?;
-        stream.write_all(b"\n")?;
         stream.flush()?;
-        let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line)?;
-        parse_ack(&line)?;
+        let line = read_json_stream(&mut stream)?;
+        parse_ack(&line, &update_id, &nonce)?;
         Ok(true)
     }
     #[cfg(windows)]
     {
-        windows_report(&payload, &endpoint)
+        windows_report(&payload, &endpoint, &update_id, &nonce)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -207,7 +366,7 @@ fn report(status: HealthStatus, build: u64, reason: &str) -> Result<bool> {
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
 
@@ -218,6 +377,7 @@ mod platform {
 
     pub struct PendingReport {
         pub report: HealthReport,
+        expected: ExpectedHealth,
         stream: UnixStream,
     }
 
@@ -260,13 +420,18 @@ mod platform {
             };
             stream.set_read_timeout(Some(Duration::from_secs(3)))?;
             stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-            let mut line = String::new();
-            {
-                let mut reader = BufReader::new(stream.try_clone()?);
-                reader.read_line(&mut line)?;
-            }
+            let text = {
+                let mut reader = stream.try_clone()?;
+                read_json_stream(&mut reader)?
+            };
             Ok(Some(PendingReport {
-                report: parse_report(&line, expected)?,
+                report: parse_report(&text, expected)?,
+                expected: ExpectedHealth {
+                    update_id: expected.update_id.clone(),
+                    nonce: expected.nonce.clone(),
+                    build: expected.build,
+                    pid: expected.pid,
+                },
                 stream,
             }))
         }
@@ -274,15 +439,15 @@ mod platform {
 
     impl PendingReport {
         pub fn ack(mut self, accepted: bool, message: &str) -> Result<()> {
-            let ack = HealthAck {
-                protocol: HEALTH_PROTOCOL,
-                ok: accepted,
-                message: message.to_string(),
-            };
-            let bytes = serde_json::to_vec(&ack)
-                .map_err(|error| Error::new(ErrorCode::Internal, "health", error.to_string()))?;
-            self.stream.write_all(&bytes)?;
-            self.stream.write_all(b"\n")?;
+            let ack = health_message(
+                if accepted { "ack" } else { "reject" },
+                &self.expected.update_id,
+                &self.expected.nonce,
+                self.expected.build,
+                u64::from(std::process::id()),
+                if accepted { "" } else { message },
+            );
+            self.stream.write_all(ack.as_bytes())?;
             self.stream.flush()?;
             Ok(())
         }
@@ -406,10 +571,32 @@ mod winpipe {
             || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED
     }
 
+    /// Reads one canonical (multi-line) JSON message from the pipe: bytes are
+    /// accumulated until they parse as a complete JSON object, since newline
+    /// framing no longer delimits health v2 messages.
     pub(super) fn read_line(handle: HANDLE, timeout: Duration, limit: usize) -> Result<String> {
         let deadline = Instant::now() + timeout;
         let mut buffer = Vec::new();
         loop {
+            match scan_json_object(&buffer) {
+                JsonScan::Done => {
+                    return String::from_utf8(buffer).map_err(|_| {
+                        Error::new(
+                            ErrorCode::InvalidState,
+                            "health",
+                            "health message is not UTF-8",
+                        )
+                    })
+                }
+                JsonScan::Malformed => {
+                    return Err(Error::new(
+                        ErrorCode::InvalidState,
+                        "health",
+                        "health message is not a single JSON object",
+                    ))
+                }
+                JsonScan::Incomplete => {}
+            }
             let mut available = 0u32;
             let ok = unsafe {
                 PeekNamedPipe(
@@ -450,18 +637,13 @@ mod winpipe {
             if ok == 0 {
                 return Err(last_error("ReadFile"));
             }
-            for byte in &chunk[..read as usize] {
-                if *byte == b'\n' {
-                    return Ok(String::from_utf8_lossy(&buffer).trim().to_string());
-                }
-                buffer.push(*byte);
-                if buffer.len() > limit {
-                    return Err(Error::new(
-                        ErrorCode::InvalidState,
-                        "health",
-                        "health message is too large",
-                    ));
-                }
+            buffer.extend_from_slice(&chunk[..read as usize]);
+            if buffer.len() > limit {
+                return Err(Error::new(
+                    ErrorCode::InvalidState,
+                    "health",
+                    "health message is too large",
+                ));
             }
         }
     }
@@ -547,13 +729,12 @@ mod winpipe {
 }
 
 #[cfg(windows)]
-fn windows_report(payload: &[u8], endpoint: &str) -> Result<bool> {
+fn windows_report(payload: &[u8], endpoint: &str, update_id: &str, nonce: &str) -> Result<bool> {
     let handle = winpipe::connect(endpoint)?;
     let result = (|| {
         winpipe::write_all(handle, payload)?;
-        winpipe::write_all(handle, b"\n")?;
-        let line = winpipe::read_line(handle, Duration::from_secs(5), 4096)?;
-        parse_ack(&line)?;
+        let line = winpipe::read_line(handle, Duration::from_secs(5), 8192)?;
+        parse_ack(&line, update_id, nonce)?;
         Ok(true)
     })();
     winpipe::close(handle);
@@ -585,6 +766,7 @@ mod platform {
 
     pub struct PendingReport {
         pub report: HealthReport,
+        expected: ExpectedHealth,
         handle: Pipe,
     }
 
@@ -611,7 +793,7 @@ mod platform {
                         winpipe::close(current.0);
                         break;
                     }
-                    let line = winpipe::read_line(current.0, Duration::from_secs(3), 4096)
+                    let line = winpipe::read_line(current.0, Duration::from_secs(3), 8192)
                         .unwrap_or_default();
                     if tx
                         .send(Incoming {
@@ -650,6 +832,12 @@ mod platform {
             match parse_report(&incoming.line, expected) {
                 Ok(report) => Ok(Some(PendingReport {
                     report,
+                    expected: ExpectedHealth {
+                        update_id: expected.update_id.clone(),
+                        nonce: expected.nonce.clone(),
+                        build: expected.build,
+                        pid: expected.pid,
+                    },
                     handle: incoming.handle,
                 })),
                 Err(error) => {
@@ -662,15 +850,15 @@ mod platform {
 
     impl PendingReport {
         pub fn ack(mut self, accepted: bool, message: &str) -> Result<()> {
-            let ack = HealthAck {
-                protocol: HEALTH_PROTOCOL,
-                ok: accepted,
-                message: message.to_string(),
-            };
-            let bytes = serde_json::to_vec(&ack)
-                .map_err(|error| Error::new(ErrorCode::Internal, "health", error.to_string()))?;
-            let result = winpipe::write_all(self.handle.0, &bytes)
-                .and_then(|_| winpipe::write_all(self.handle.0, b"\n"));
+            let ack = health_message(
+                if accepted { "ack" } else { "reject" },
+                &self.expected.update_id,
+                &self.expected.nonce,
+                self.expected.build,
+                u64::from(std::process::id()),
+                if accepted { "" } else { message },
+            );
+            let result = winpipe::write_all(self.handle.0, ack.as_bytes());
             winpipe::disconnect(self.handle.0);
             winpipe::close(self.handle.0);
             self.handle = Pipe(std::ptr::null_mut());
