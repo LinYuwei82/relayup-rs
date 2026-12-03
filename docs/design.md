@@ -215,8 +215,10 @@ journal 只描述已签名更新和恢复状态，**不保存** `install_root`�
 prepared → materializing → ready → applying → applied
          → health_wait → health_passed → committed
 
-applied / health_wait / health_passed 失败
+applied / health_wait 失败
          → rollback_pending → rolled_back
+
+health_passed 后失败 / ack 丢失 → 直接提交（不回滚）
 ```
 
 | state | 含义 | 再次进入 |

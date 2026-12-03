@@ -20,7 +20,7 @@
 主线实现是 C++23 的 [relayup](https://github.com/LinYuwei82/relayup)；relayup-rs 是探索与验证分支，用 Rust 复刻核心链路，目标是**语义对齐、可对照、可快速试错**：
 
 - 清单同为 schema 1（`product` / `version` / `build` / `channel` / `rollout` / `artifact` / `signature_url`）。
-- journal 状态机一致：`prepared → materializing → ready → applying → applied → health_wait → health_passed → committed`；`applied` / `health_wait` / `health_passed` 之后失败进入 `rollback_pending → rolled_back`，`committed` / `rolled_back` 为终态。
+- journal 状态机一致：`prepared → materializing → ready → applying → applied → health_wait → health_passed → committed`；`applied` / `health_wait` 失败进入 `rollback_pending → rolled_back`，`health_passed` 之后直接提交（ack 丢失也不回滚），`committed` / `rolled_back` 为终态。
 - 健康握手沿用同一套 env + 本地 IPC + nonce/update_id/build/pid 身份校验；helper protocol 也对齐到 2。
 - 清单极简 JSON 与 journal 字段可直接并排比较，便于两套实现互相验证。
 
