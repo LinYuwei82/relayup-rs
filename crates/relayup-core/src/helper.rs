@@ -1458,9 +1458,14 @@ mod wire_tests {
 
     #[test]
     fn request_roundtrip_carries_the_full_journal() {
+        // A platform-native absolute path: "/tmp/..." has no drive prefix on
+        // Windows and correctly fails the absolute-path gate there.
+        let payload_path = std::env::temp_dir()
+            .join("relayup-test-stage")
+            .join("payload");
         let request = HelperRequest {
             journal: sample_journal(),
-            payload_path: PathBuf::from("/tmp/stage/payload"),
+            payload_path,
         };
         let text = helper_request_json(&request).unwrap();
         let parsed = parse_helper_request(&text).unwrap();
