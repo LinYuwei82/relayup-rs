@@ -1,8 +1,8 @@
+use crate::envelope::MAX_ENVELOPE_BYTES;
 use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::{
     copy_file_limited, copy_tree_limited, read_regular_limited, remove_any, safe_join,
 };
-use crate::envelope::MAX_ENVELOPE_BYTES;
 use crate::hash::{sha256_file, sha256_tree};
 use crate::manifest::{Artifact, InstallMode, Manifest};
 use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};

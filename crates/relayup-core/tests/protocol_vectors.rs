@@ -3,16 +3,18 @@
 //! repository). Any change to health v2 or helper v3 serialization must keep
 //! these green or update the vector file in both repositories together.
 
-use relayup_core::helper::{helper_reply_json, helper_request_json, HelperRequest};
 use relayup_core::health::health_message;
+use relayup_core::helper::{helper_reply_json, helper_request_json, HelperRequest};
 use relayup_core::journal::{self, JournalState};
 use relayup_core::manifest::InstallMode;
 use serde_json::Value;
 use std::path::Path;
 
 fn vectors() -> Value {
-    let raw = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/protocol_vectors.json"))
-        .expect("protocol_vectors.json must be vendored next to the tree hash vectors");
+    let raw = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/protocol_vectors.json"),
+    )
+    .expect("protocol_vectors.json must be vendored next to the tree hash vectors");
     serde_json::from_slice(&raw).expect("protocol vectors are valid JSON")
 }
 

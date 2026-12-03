@@ -104,7 +104,10 @@ mod tests {
 
     #[test]
     fn empty_containers_stay_inline() {
-        assert_eq!(dump(&json!({"a":{},"b":[]}), 0), "{\n\"a\": {},\n\"b\": []\n}\n");
+        assert_eq!(
+            dump(&json!({"a":{},"b":[]}), 0),
+            "{\n\"a\": {},\n\"b\": []\n}\n"
+        );
     }
 
     #[test]

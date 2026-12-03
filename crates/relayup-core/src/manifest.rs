@@ -357,8 +357,7 @@ mod tests {
         for forbidden in ["signature", "signature_url", "key_id"] {
             let mut value: serde_json::Value = serde_json::from_slice(&sample()).unwrap();
             value[forbidden] = serde_json::json!("manifest.sig");
-            let error =
-                Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+            let error = Manifest::parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidManifest, "{forbidden}");
             assert!(error.message.contains(forbidden), "{}", error.message);
         }

@@ -72,19 +72,21 @@ fn parse_message(text: &str) -> Result<WireMessage> {
             "health message is too large",
         ));
     }
-    let root: serde_json::Value =
-        serde_json::from_str(text.trim()).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "health",
-                format!("invalid health message: {error}"),
-            )
-        })?;
-    let object = root.as_object().ok_or_else(|| {
-        Error::new(ErrorCode::InvalidState, "health", "health message is not an object")
+    let root: serde_json::Value = serde_json::from_str(text.trim()).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            format!("invalid health message: {error}"),
+        )
     })?;
-    if object.get("relayup").and_then(serde_json::Value::as_u64)
-        != Some(u64::from(HEALTH_PROTOCOL))
+    let object = root.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidState,
+            "health",
+            "health message is not an object",
+        )
+    })?;
+    if object.get("relayup").and_then(serde_json::Value::as_u64) != Some(u64::from(HEALTH_PROTOCOL))
     {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -109,13 +111,16 @@ fn parse_message(text: &str) -> Result<WireMessage> {
     let update_id = member("update_id")?;
     let nonce = member("nonce")?;
     let number = |name: &str| -> Result<u64> {
-        object.get(name).and_then(serde_json::Value::as_u64).ok_or_else(|| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "health",
-                format!("health message is missing {name}"),
-            )
-        })
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidState,
+                    "health",
+                    format!("health message is missing {name}"),
+                )
+            })
     };
     let build = number("build")?;
     let pid = number("pid")?;

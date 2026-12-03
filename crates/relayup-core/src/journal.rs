@@ -116,7 +116,10 @@ pub struct UpdaterFailure {
 
 pub const STDERR_TAIL_BYTES: u64 = 4096;
 
-fn serialize_manifest_payload<S>(value: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+fn serialize_manifest_payload<S>(
+    value: &[u8],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
@@ -273,11 +276,8 @@ impl Journal {
                 "v3 updates must bind a signed manifest (journal is missing the manifest payload, signature or health nonce)",
             ));
         }
-        let expected = derive_update_id(
-            &self.product,
-            &self.manifest_raw,
-            &self.manifest_signature,
-        );
+        let expected =
+            derive_update_id(&self.product, &self.manifest_raw, &self.manifest_signature);
         if expected != self.update_id {
             return Err(Error::new(
                 ErrorCode::InvalidJournal,
@@ -336,9 +336,7 @@ pub fn parse(bytes: &[u8]) -> Result<Journal> {
             "v3 journals must use manifest_payload_b64; the legacy manifest_raw field is not allowed",
         ));
     }
-    if value.get("schema").and_then(serde_json::Value::as_u64)
-        != Some(u64::from(JOURNAL_SCHEMA))
-    {
+    if value.get("schema").and_then(serde_json::Value::as_u64) != Some(u64::from(JOURNAL_SCHEMA)) {
         return Err(Error::new(
             ErrorCode::Unsupported,
             "journal",
@@ -486,11 +484,7 @@ mod tests {
             value["schema"] = serde_json::json!(schema);
             let error = parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
             assert_eq!(error.code, ErrorCode::Unsupported, "schema {schema}");
-            assert!(
-                error.message.contains("schema 3"),
-                "{}",
-                error.message
-            );
+            assert!(error.message.contains("schema 3"), "{}", error.message);
         }
     }
 

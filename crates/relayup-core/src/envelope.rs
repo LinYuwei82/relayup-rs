@@ -208,12 +208,11 @@ mod tests {
         assert_eq!(envelope.key_id, "k-2026");
         // The signature domain is the raw payload bytes; the declared key id
         // pins verification to the key that sealed it.
-        let keyring =
-            crate::signature::Keyring::from_specs(&[format!(
-                "k-2026={}",
-                keys.public_key_base64()
-            )])
-            .unwrap();
+        let keyring = crate::signature::Keyring::from_specs(&[format!(
+            "k-2026={}",
+            keys.public_key_base64()
+        )])
+        .unwrap();
         keyring
             .verify_manifest(&envelope.payload, &envelope.signature_b64, Some("k-2026"))
             .unwrap();
@@ -251,8 +250,9 @@ mod tests {
         assert!(error.message.contains("version"), "{}", error.message);
 
         // Non-numeric or zero versions are rejected as well.
-        let error = parse_envelope(br#"{"relayup":"1","payload_b64":"e30=","signature_b64":"AA=="}"#)
-            .unwrap_err();
+        let error =
+            parse_envelope(br#"{"relayup":"1","payload_b64":"e30=","signature_b64":"AA=="}"#)
+                .unwrap_err();
         assert_eq!(error.code, ErrorCode::Unsupported);
     }
 
@@ -290,9 +290,8 @@ mod tests {
     fn signature_must_be_exactly_64_bytes() {
         // "c2ln" decodes to 3 bytes: structurally a valid canonical base64 but
         // not an Ed25519 signature.
-        let error =
-            parse_envelope(br#"{"relayup":1,"payload_b64":"e30=","signature_b64":"c2ln"}"#)
-                .unwrap_err();
+        let error = parse_envelope(br#"{"relayup":1,"payload_b64":"e30=","signature_b64":"c2ln"}"#)
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::SignatureInvalid);
     }
 
@@ -313,10 +312,8 @@ mod tests {
         ];
         for case in cases {
             let error = parse_envelope(
-                format!(
-                    r#"{{"relayup":1,"payload_b64":"e30=","signature_b64":"{case}"}}"#
-                )
-                .as_bytes(),
+                format!(r#"{{"relayup":1,"payload_b64":"e30=","signature_b64":"{case}"}}"#)
+                    .as_bytes(),
             )
             .unwrap_err();
             assert!(
@@ -341,10 +338,8 @@ mod tests {
         let sixtyfour = BASE64.encode(vec![7u8; 64]);
         let wrapped = format!("{} {}", &sixtyfour[..10], &sixtyfour[10..]);
         let envelope = parse_envelope(
-            format!(
-                r#"{{"relayup":1,"payload_b64":"e30=","signature_b64":"{wrapped}"}}"#
-            )
-            .as_bytes(),
+            format!(r#"{{"relayup":1,"payload_b64":"e30=","signature_b64":"{wrapped}"}}"#)
+                .as_bytes(),
         )
         .unwrap();
         assert_eq!(envelope.signature_b64, sixtyfour);

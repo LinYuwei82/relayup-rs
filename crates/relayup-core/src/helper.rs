@@ -41,7 +41,11 @@ fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<String> {
     let mut body = vec![0u8; size];
     reader.read_exact(&mut body)?;
     String::from_utf8(body).map_err(|_| {
-        Error::new(ErrorCode::InvalidState, "helper", "helper frame is not UTF-8")
+        Error::new(
+            ErrorCode::InvalidState,
+            "helper",
+            "helper frame is not UTF-8",
+        )
     })
 }
 
@@ -280,23 +284,17 @@ pub fn helper_request_json(request: &HelperRequest) -> Result<String> {
 /// bad payload reference is InvalidState, a missing/broken update block is an
 /// InvalidJournal.
 pub fn parse_helper_request(text: &str) -> Result<HelperRequest> {
-    let root: serde_json::Value =
-        serde_json::from_str(text).map_err(|error| {
-            Error::new(
-                ErrorCode::InvalidState,
-                "helper",
-                format!("助手请求不是合法 JSON: {error}"),
-            )
-        })?;
-    let object = root.as_object().ok_or_else(|| {
+    let root: serde_json::Value = serde_json::from_str(text).map_err(|error| {
         Error::new(
             ErrorCode::InvalidState,
             "helper",
-            "助手请求不是 JSON 对象",
+            format!("助手请求不是合法 JSON: {error}"),
         )
     })?;
-    if object.get("relayup").and_then(serde_json::Value::as_u64)
-        != Some(u64::from(HELPER_PROTOCOL))
+    let object = root
+        .as_object()
+        .ok_or_else(|| Error::new(ErrorCode::InvalidState, "helper", "助手请求不是 JSON 对象"))?;
+    if object.get("relayup").and_then(serde_json::Value::as_u64) != Some(u64::from(HELPER_PROTOCOL))
     {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -371,9 +369,12 @@ pub fn helper_reply_json_with_journal(
     if let Some(journal) = final_journal {
         match serde_json::to_value(journal) {
             Ok(value) => root.insert("journal".into(), value),
-            Err(error) => root.insert("message".into(), serde_json::json!(format!(
-                "{message}; cannot serialize the applied journal: {error}"
-            ))),
+            Err(error) => root.insert(
+                "message".into(),
+                serde_json::json!(format!(
+                    "{message}; cannot serialize the applied journal: {error}"
+                )),
+            ),
         };
     }
     crate::wire::dump(&serde_json::Value::Object(root), 0)
@@ -383,23 +384,17 @@ pub fn helper_reply_json_with_journal(
 /// An `ok` reply may carry the applied journal (see
 /// [`helper_reply_json_with_journal`]).
 fn parse_helper_reply(text: &str) -> Result<Option<Journal>> {
-    let root: serde_json::Value =
-        serde_json::from_str(text).map_err(|error| {
-            Error::new(
-                ErrorCode::Internal,
-                "helper",
-                format!("助手响应不是 JSON 对象: {error}"),
-            )
-        })?;
-    let object = root.as_object().ok_or_else(|| {
+    let root: serde_json::Value = serde_json::from_str(text).map_err(|error| {
         Error::new(
             ErrorCode::Internal,
             "helper",
-            "助手响应不是 JSON 对象",
+            format!("助手响应不是 JSON 对象: {error}"),
         )
     })?;
-    if object.get("relayup").and_then(serde_json::Value::as_u64)
-        != Some(u64::from(HELPER_PROTOCOL))
+    let object = root
+        .as_object()
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "helper", "助手响应不是 JSON 对象"))?;
+    if object.get("relayup").and_then(serde_json::Value::as_u64) != Some(u64::from(HELPER_PROTOCOL))
     {
         return Err(Error::new(
             ErrorCode::Unsupported,
@@ -432,10 +427,11 @@ fn parse_helper_reply(text: &str) -> Result<Option<Journal>> {
         .filter(|value| value.is_object())
         .map(|value| {
             journal::parse(
-                serde_json::to_vec(value).map_err(|error| {
-                    Error::new(ErrorCode::InvalidJournal, "helper", error.to_string())
-                })?
-                .as_slice(),
+                serde_json::to_vec(value)
+                    .map_err(|error| {
+                        Error::new(ErrorCode::InvalidJournal, "helper", error.to_string())
+                    })?
+                    .as_slice(),
             )
         })
         .transpose()
@@ -614,7 +610,6 @@ mod platform {
         let request = parse_helper_request(&text)?;
         execute(config, &request)
     }
-
 
     pub fn request(socket: &Path, request: &HelperRequest) -> Result<Journal> {
         let mut stream = UnixStream::connect(socket).map_err(|error| {
@@ -957,7 +952,11 @@ mod platform {
         let mut body = vec![0u8; size as usize];
         read_exact_pipe(pipe, &mut body, deadline)?;
         String::from_utf8(body).map_err(|_| {
-            Error::new(ErrorCode::InvalidState, "helper", "helper frame is not UTF-8")
+            Error::new(
+                ErrorCode::InvalidState,
+                "helper",
+                "helper frame is not UTF-8",
+            )
         })
     }
 
@@ -1448,7 +1447,11 @@ mod wire_tests {
     fn request_with_foreign_protocol_version_is_unsupported() {
         let error = parse_helper_request(r#"{"relayup":999,"action":"apply"}"#).unwrap_err();
         assert_eq!(error.code, ErrorCode::Unsupported);
-        assert!(error.message.contains("助手协议版本不匹配"), "{}", error.message);
+        assert!(
+            error.message.contains("助手协议版本不匹配"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -1481,8 +1484,7 @@ mod wire_tests {
         let plain = helper_reply_json(true, "None", "applied");
         assert!(parse_helper_reply(&plain).unwrap().is_none());
         let journal = sample_journal();
-        let sealed =
-            helper_reply_json_with_journal(true, "None", "applied", Some(&journal));
+        let sealed = helper_reply_json_with_journal(true, "None", "applied", Some(&journal));
         // The base members keep their canonical order; journal sorts after it.
         assert!(sealed.contains("\"journal\": {"));
         let applied = parse_helper_reply(&sealed).unwrap().unwrap();
@@ -1495,6 +1497,10 @@ mod wire_tests {
         let text = helper_reply_json(false, "PermissionDenied", "no peer uid");
         let error = parse_helper_reply(&text).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidState);
-        assert!(error.message.contains("helper rejected: no peer uid"), "{}", error.message);
+        assert!(
+            error.message.contains("helper rejected: no peer uid"),
+            "{}",
+            error.message
+        );
     }
 }

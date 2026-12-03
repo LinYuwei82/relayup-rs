@@ -607,11 +607,7 @@ fn http_bare_manifest_feed_is_rejected_as_not_an_envelope() {
     let (manager, _work) = manager(&server, &feed);
     let error = manager.check("1.0.0", 1).unwrap_err();
     assert_eq!(error.code, ErrorCode::Unsupported);
-    assert!(
-        error.message.contains("relayup"),
-        "{}",
-        error.message
-    );
+    assert!(error.message.contains("relayup"), "{}", error.message);
 }
 
 #[test]
