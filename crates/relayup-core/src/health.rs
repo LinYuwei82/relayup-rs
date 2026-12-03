@@ -223,10 +223,12 @@ fn scan_json_object(bytes: &[u8]) -> JsonScan {
     }
 }
 
+#[cfg(unix)]
 const MAX_HEALTH_MESSAGE_BYTES: usize = 8192;
 
 /// Reads exactly one canonical JSON message from a byte stream (one message
 /// per connection on both transports).
+#[cfg(unix)]
 fn read_json_stream<R: std::io::Read>(reader: &mut R) -> Result<String> {
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];

@@ -34,6 +34,7 @@ fn decode_frame_size(bytes: &[u8; 4]) -> Result<u32> {
     Ok(size)
 }
 
+#[cfg(unix)]
 fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<String> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header)?;
@@ -49,6 +50,7 @@ fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<String> {
     })
 }
 
+#[cfg(unix)]
 fn write_frame<W: std::io::Write>(writer: &mut W, text: &str) -> Result<()> {
     writer.write_all(&encode_frame(text))?;
     writer.flush()?;
