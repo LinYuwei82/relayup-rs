@@ -26,6 +26,144 @@ fn demo_app() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_relayup-demo-app"))
 }
 
+fn sign_tool() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_relayup-sign"))
+}
+
+fn delta_tool() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_relayup-delta"))
+}
+
+#[test]
+fn standalone_sign_cli_matches_reference_output_contract() {
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path().join("release-key");
+    let keygen = run_ok(
+        Command::new(sign_tool())
+            .arg("keygen")
+            .arg("--out")
+            .arg(&prefix)
+            .args(["--id", "release"]),
+    );
+    let keygen_stdout = String::from_utf8_lossy(&keygen.stdout);
+    assert!(keygen_stdout.contains("key_id=release"));
+    assert!(keygen_stdout.contains("public_key_spec=release="));
+
+    let input = temp.path().join("payload.bin");
+    fs::write(&input, b"exact signed bytes").unwrap();
+    let sign = run_ok(
+        Command::new(sign_tool())
+            .arg("sign")
+            .arg("--key")
+            .arg(prefix.with_extension("secret"))
+            .arg("--input")
+            .arg(&input),
+    );
+    let signature = String::from_utf8(sign.stdout).unwrap();
+    assert_eq!(signature.lines().count(), 1);
+    assert!(!signature.contains("signature_file="));
+    let signature_path = temp.path().join("payload.sig");
+    fs::write(&signature_path, signature).unwrap();
+
+    let public = fs::read_to_string(prefix.with_extension("public")).unwrap();
+    let verify = run_ok(
+        Command::new(sign_tool())
+            .arg("verify")
+            .args(["--public-key", public.trim()])
+            .arg("--input")
+            .arg(&input)
+            .arg("--signature")
+            .arg(&signature_path),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&verify.stdout).trim(),
+        "signature ok"
+    );
+
+    let keyid = run_ok(
+        Command::new(sign_tool())
+            .arg("keyid")
+            .arg("--key")
+            .arg(prefix.with_extension("secret")),
+    );
+    assert_eq!(String::from_utf8_lossy(&keyid.stdout).trim().len(), 32);
+
+    let envelope = temp.path().join("manifest.json");
+    run_ok(
+        Command::new(sign_tool())
+            .arg("seal")
+            .arg("--key")
+            .arg(prefix.with_extension("secret"))
+            .arg("--input")
+            .arg(&input)
+            .arg("--output")
+            .arg(&envelope),
+    );
+    let parsed: Value = serde_json::from_slice(&fs::read(envelope).unwrap()).unwrap();
+    assert!(parsed.get("key_id").is_none());
+}
+
+#[test]
+fn standalone_delta_cli_emits_reference_metadata_and_roundtrips() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old.bin");
+    let new = temp.path().join("new.bin");
+    let patch = temp.path().join("change.rldp2");
+    let restored = temp.path().join("restored.bin");
+    let base: Vec<u8> = (0..8192u32).flat_map(|value| value.to_le_bytes()).collect();
+    let mut target = base.clone();
+    target[128..132].copy_from_slice(b"rust");
+    target.extend_from_slice(b"tail");
+    fs::write(&old, &base).unwrap();
+    fs::write(&new, &target).unwrap();
+
+    let output = run_ok(
+        Command::new(delta_tool())
+            .arg("--old")
+            .arg(&old)
+            .arg("--new")
+            .arg(&new)
+            .arg("--output")
+            .arg(&patch)
+            .args(["--memory-budget", "16777216"]),
+    );
+    let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(metadata["format"], "RLDP2");
+    assert_eq!(metadata["base_sha256"], sha256_bytes(&base));
+    assert_eq!(metadata["result_sha256"], sha256_bytes(&target));
+    assert_eq!(metadata["result_size"], target.len());
+    assert!(metadata["op_count"].as_u64().unwrap() >= 2);
+    assert!(metadata["copied_bytes"].as_u64().unwrap() > 0);
+    assert!(metadata["literal_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(metadata["memory_budget"], 16_777_216);
+    assert_eq!(metadata["index_slots"], 524_288);
+    assert!(metadata["memory_bytes"].as_u64().unwrap() > 0);
+
+    run_ok(
+        Command::new(delta_tool())
+            .arg("apply")
+            .arg("--base")
+            .arg(&old)
+            .arg("--patch")
+            .arg(&patch)
+            .arg("--output")
+            .arg(&restored),
+    );
+    assert_eq!(fs::read(restored).unwrap(), target);
+
+    let too_small = Command::new(delta_tool())
+        .arg("--old")
+        .arg(&old)
+        .arg("--new")
+        .arg(&new)
+        .arg("--output")
+        .arg(temp.path().join("rejected.rldp2"))
+        .args(["--memory-budget", "1024"])
+        .output()
+        .unwrap();
+    assert!(!too_small.status.success());
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     root: PathBuf,
@@ -2237,6 +2375,103 @@ fn absolute_http_url_completes_the_full_update_chain() {
         (1..=2).contains(&hits),
         "payload fetched {hits} times; expected at most one retry"
     );
+}
+
+#[test]
+fn direct_updater_abort_marker_exits_before_ack_and_apply() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(output.status.success());
+    let journal_path = fixture.journal_path();
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+
+    let ack = fixture.work.join("direct.ack");
+    let abort = fixture.work.join("direct.abort");
+    fs::write(&abort, b"abort").unwrap();
+    let mut command = Command::new(updater());
+    command
+        .arg("--apply")
+        .arg(&journal_path)
+        .args(["--work", fixture.work.to_str().unwrap()])
+        .arg("--lock")
+        .arg(fixture.work.join("direct.apply.lock"))
+        .arg("--ack")
+        .arg(&ack)
+        .arg("--abort")
+        .arg(&abort)
+        .args(["--product", "demo"])
+        .args(["--keep-backups", "-1"])
+        .args(["--install-root", fixture.install.to_str().unwrap()])
+        .args(["--relaunch-exe", "demo-app"])
+        .args(["--public-key", &fixture.spec]);
+    let output = run_ok(&mut command);
+    assert!(output.stdout.is_empty());
+    assert!(!ack.exists(), "abort must be checked before ready marker");
+    assert_eq!(fixture.journal().state, JournalState::Committed);
+}
+
+#[test]
+fn direct_updater_writes_ack_waits_and_is_idempotent_on_committed_journal() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(output.status.success());
+    let journal_path = fixture.journal_path();
+
+    let ack = fixture.work.join("direct-ready.ack");
+    let abort = fixture.work.join("direct-ready.abort");
+    let mut command = Command::new(updater());
+    command
+        .arg("--apply")
+        .arg(&journal_path)
+        .arg("--work")
+        .arg(&fixture.work)
+        .arg("--lock")
+        .arg(fixture.work.join("direct-ready.lock"))
+        .arg("--ack")
+        .arg(&ack)
+        .arg("--abort")
+        .arg(&abort)
+        .args(["--wait-pid", "99999999"])
+        .args(["--no-self-update"])
+        .args(["--product", "demo"])
+        .args(["--install-root", fixture.install.to_str().unwrap()])
+        .args(["--relaunch-exe", "demo-app"])
+        .args(["--public-key", &fixture.spec]);
+    let output = run_ok(&mut command);
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(&ack).unwrap(), b"ready");
+    assert!(!abort.exists());
+    assert_eq!(fixture.journal().state, JournalState::Committed);
+}
+
+#[test]
+fn direct_updater_helper_requires_absolute_payload_before_apply() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(output.status.success());
+
+    let output = Command::new(updater())
+        .arg("--apply")
+        .arg(fixture.journal_path())
+        .arg("--work")
+        .arg(&fixture.work)
+        .arg("--no-self-update")
+        .args(["--helper-service", "relayup-test-helper"])
+        .args(["--product", "demo"])
+        .args(["--install-root", fixture.install.to_str().unwrap()])
+        .args(["--relaunch-exe", "demo-app"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("payload"));
+    assert_eq!(fixture.journal().state, JournalState::Committed);
 }
 
 #[test]

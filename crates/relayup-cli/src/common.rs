@@ -27,7 +27,7 @@ pub struct PolicyArgs {
     pub product: String,
     #[arg(long)]
     pub install_root: PathBuf,
-    #[arg(long)]
+    #[arg(long, alias = "work")]
     pub work_root: PathBuf,
     #[arg(long)]
     pub relaunch_exe: String,
@@ -36,14 +36,15 @@ pub struct PolicyArgs {
     /// Install-root-relative path to carry across a tree update; repeatable.
     #[arg(long = "preserve", value_name = "RELATIVE_PATH")]
     pub preserved_paths: Vec<String>,
-    #[arg(long = "public-key", required = true)]
+    #[arg(long = "public-key")]
     pub public_keys: Vec<String>,
     #[arg(long, default_value_t = 30_000)]
     pub health_timeout_ms: u64,
     #[arg(long, default_value_t = 5_000)]
     pub health_grace_ms: u64,
-    #[arg(long, default_value_t = 1)]
-    pub keep_backups: u32,
+    /// Number of old trees to retain; -1 retains every backup.
+    #[arg(long, allow_hyphen_values = true, default_value_t = 1)]
+    pub keep_backups: i32,
     #[arg(long, default_value = "8589934592")]
     pub max_payload_bytes: u64,
     #[arg(long, default_value_t = 100_000)]
@@ -72,7 +73,11 @@ impl PolicyArgs {
             manifest_public_keys: self.public_keys.clone(),
             health_timeout: Duration::from_millis(self.health_timeout_ms),
             health_grace: Duration::from_millis(self.health_grace_ms),
-            keep_backups: self.keep_backups,
+            keep_backups: if self.keep_backups < 0 {
+                u32::MAX
+            } else {
+                self.keep_backups as u32
+            },
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
             require_platform_signature: self.require_platform_signature,

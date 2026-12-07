@@ -20,6 +20,7 @@ pub mod policy;
 pub mod process;
 pub mod provider;
 pub mod scheduler;
+pub mod self_update;
 pub mod signature;
 pub mod state;
 pub mod system_proxy;
