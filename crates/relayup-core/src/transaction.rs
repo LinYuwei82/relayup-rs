@@ -3,7 +3,7 @@ use crate::failpoint;
 use crate::fsutil;
 use crate::hash::{sha256_entity, sha256_file};
 use crate::health::{
-    ExpectedHealth, HealthServer, HealthStatus, ENV_BUILD, ENV_ENDPOINT, ENV_NONCE, ENV_UPDATE_ID,
+    ExpectedHealth, HealthServer, HealthStatus, ENV_ENDPOINT, ENV_NONCE, ENV_UPDATE_ID,
 };
 use crate::journal::{self, Journal, JournalState};
 use crate::manifest::{InstallMode, Manifest};
@@ -702,7 +702,6 @@ impl Transaction {
             (ENV_ENDPOINT.to_string(), endpoint),
             (ENV_UPDATE_ID.to_string(), self.journal.update_id.clone()),
             (ENV_NONCE.to_string(), self.journal.health_nonce.clone()),
-            (ENV_BUILD.to_string(), self.journal.to_build.to_string()),
         ];
         #[cfg(windows)]
         let client_token = Some(self.policy.relaunch_token).filter(|token| !token.is_null());

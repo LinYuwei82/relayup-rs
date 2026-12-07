@@ -26,6 +26,10 @@ pub enum ErrorCode {
     InvalidPatch,
     /// 对应 C++ `ErrorCode::Security` / `RELAYUP_ERROR_SECURITY = 19`。
     Security,
+    /// SPKI pin 校验失败：确定性安全错误，不重试、不换源。
+    PinMismatch,
+    /// 代理要求认证或认证失败：确定性错误，不进入退避循环。
+    ProxyAuthRequired,
 }
 
 impl ErrorCode {
@@ -51,6 +55,8 @@ impl ErrorCode {
             ErrorCode::Internal => "Internal",
             ErrorCode::InvalidPatch => "InvalidPatch",
             ErrorCode::Security => "Security",
+            ErrorCode::PinMismatch => "PinMismatch",
+            ErrorCode::ProxyAuthRequired => "ProxyAuthRequired",
         }
     }
 }
@@ -129,7 +135,11 @@ mod tests {
     use super::ErrorCode;
 
     #[test]
-    fn security_error_code_matches_cpp_position() {
+    fn security_error_codes_match_cpp_positions() {
         assert_eq!(ErrorCode::Security as i32, 19);
+        assert_eq!(ErrorCode::PinMismatch as i32, 20);
+        assert_eq!(ErrorCode::ProxyAuthRequired as i32, 21);
+        assert_eq!(ErrorCode::PinMismatch.as_str(), "PinMismatch");
+        assert_eq!(ErrorCode::ProxyAuthRequired.as_str(), "ProxyAuthRequired");
     }
 }

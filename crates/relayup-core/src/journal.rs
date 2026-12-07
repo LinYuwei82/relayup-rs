@@ -344,18 +344,11 @@ impl Journal {
                 format!("only journal schema {JOURNAL_SCHEMA} is supported"),
             ));
         }
-        if self.product.trim().is_empty() {
+        if self.product.is_empty() || self.to_version.is_empty() || self.to_build == 0 {
             return Err(Error::new(
                 ErrorCode::InvalidJournal,
                 "journal",
-                "journal product is empty",
-            ));
-        }
-        if self.to_version.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::InvalidJournal,
-                "journal",
-                "journal target version is empty",
+                "journal is missing product/version/build",
             ));
         }
         if !is_lower_sha256_hex(&self.artifact_sha256) {
@@ -365,14 +358,79 @@ impl Journal {
                 "journal artifact sha256 is invalid",
             ));
         }
-        if self.manifest_raw.is_empty()
-            || self.manifest_signature.trim().is_empty()
-            || self.health_nonce.trim().is_empty()
+        if self.archive_sha256.is_empty() != self.archive_expanded_size.is_none()
+            || (!self.archive_sha256.is_empty() && !is_lower_sha256_hex(&self.archive_sha256))
         {
             return Err(Error::new(
                 ErrorCode::InvalidJournal,
                 "journal",
-                "v3 updates must bind a signed manifest (journal is missing the manifest payload, signature or health nonce)",
+                "archive journals must carry both archive_sha256 and archive_expanded_size",
+            ));
+        }
+        if self.manifest_raw.is_empty() || self.manifest_signature.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                "v3 updates must bind a signed manifest",
+            ));
+        }
+        if self.install_mode == InstallMode::File {
+            let payload = Path::new(&self.payload_name);
+            if self.payload_name.is_empty()
+                || payload.is_absolute()
+                || crate::policy::normalize_lexically(payload) != payload
+                || self.payload_name.contains("..")
+            {
+                return Err(Error::new(
+                    ErrorCode::InvalidJournal,
+                    "journal",
+                    "file-mode payload_file is invalid",
+                ));
+            }
+        }
+        if matches!(
+            self.state,
+            JournalState::HealthWait
+                | JournalState::HealthPassed
+                | JournalState::RollbackPending
+                | JournalState::Committed
+        ) && self.health_nonce.is_empty()
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                "health transaction is missing its nonce",
+            ));
+        }
+        if !self.platform_signature_mode.is_empty()
+            && !matches!(
+                self.platform_signature_mode.as_str(),
+                "disabled" | "strict" | "log_only"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                "unknown platform signature mode",
+            ));
+        }
+        if !self.platform_signature_status.is_empty()
+            && !matches!(
+                self.platform_signature_status.as_str(),
+                "verified"
+                    | "unsigned"
+                    | "untrusted"
+                    | "expired"
+                    | "revoked"
+                    | "invalid"
+                    | "unsupported"
+                    | "not_checked"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                "unknown platform signature status",
             ));
         }
         let expected =
@@ -428,6 +486,22 @@ pub fn parse(bytes: &[u8]) -> Result<Journal> {
             "journal",
             "journal JSON must be an object",
         ));
+    }
+    for forbidden in [
+        "install_root",
+        "staging_root",
+        "backup_root",
+        "relaunch_exe",
+        "relaunch_args",
+        "health_file",
+    ] {
+        if value.get(forbidden).is_some() {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                format!("journal must not contain execution path field {forbidden}"),
+            ));
+        }
     }
     // v2 used the raw-string `manifest_raw` field; v3 must never accept it.
     if value.get("manifest_raw").is_some() {
@@ -596,6 +670,59 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_identity_fields_like_cpp() {
+        let mut journal = sample();
+        journal.to_build = 0;
+        assert_eq!(
+            journal.validate_identity().unwrap_err().code,
+            ErrorCode::InvalidJournal
+        );
+
+        let mut journal = sample();
+        journal.archive_sha256 = "a".repeat(64);
+        assert!(journal.validate_identity().is_err());
+        journal.archive_expanded_size = Some(1);
+        assert!(journal.validate_identity().is_ok());
+
+        let mut journal = sample();
+        journal.platform_signature_mode = "unknown".into();
+        assert!(journal.validate_identity().is_err());
+        journal.platform_signature_mode = "strict".into();
+        journal.platform_signature_status = "unknown".into();
+        assert!(journal.validate_identity().is_err());
+        journal.platform_signature_status = "verified".into();
+        assert!(journal.validate_identity().is_ok());
+    }
+
+    #[test]
+    fn file_payload_and_execution_path_fields_are_rejected() {
+        let mut journal = sample();
+        journal.install_mode = InstallMode::File;
+        journal.payload_name = "../outside".into();
+        assert!(journal.validate_identity().is_err());
+        journal.payload_name = "app.bin".into();
+        assert!(journal.validate_identity().is_ok());
+
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
+        value["relaunch_exe"] = "../evil".into();
+        let error = parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidJournal);
+        assert!(error.message.contains("relaunch_exe"));
+    }
+
+    #[test]
+    fn prepared_journal_may_defer_nonce_but_health_states_must_have_one() {
+        let mut journal = sample();
+        journal.health_nonce.clear();
+        assert!(journal.validate_identity().is_ok());
+        journal.state = JournalState::HealthWait;
+        assert!(journal.validate_identity().is_err());
+        journal.health_nonce = "nonce".into();
+        assert!(journal.validate_identity().is_ok());
+    }
+
+    #[test]
     fn rejects_old_journal_schema() {
         for schema in [1u32, 2, 3, 5] {
             let mut value: serde_json::Value =
@@ -748,8 +875,11 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            assert!(!is_safe_preserved_relative("data\\file"));
+            // C++ accepts a native separator between normal components; only
+            // trailing empty components and escapes are rejected.
+            assert!(is_safe_preserved_relative("data\\file"));
             assert!(!is_safe_preserved_relative("data\\"));
+            assert!(!is_safe_preserved_relative("data\\..\\escape"));
         }
     }
 

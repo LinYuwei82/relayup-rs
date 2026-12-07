@@ -87,6 +87,12 @@ pub struct HelperConfig {
     /// configuration, never a value taken from the journal.
     #[serde(default, deserialize_with = "string_array_or_null")]
     pub preserved_paths: Vec<String>,
+    #[serde(
+        rename = "public_keys",
+        alias = "manifest_public_keys",
+        default,
+        deserialize_with = "string_array_or_null"
+    )]
     pub manifest_public_keys: Vec<String>,
     #[serde(default = "default_health_timeout_ms")]
     pub health_timeout_ms: u64,
@@ -1565,6 +1571,22 @@ mod wire_tests {
                 assert!(config.relaunch_args.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn helper_config_accepts_cpp_public_keys_and_legacy_alias() {
+        for key in ["public_keys", "manifest_public_keys"] {
+            let mut raw = config_json_for_array_validation();
+            let object = raw.as_object_mut().unwrap();
+            let keys = object.remove("manifest_public_keys").unwrap();
+            object.insert(key.to_string(), keys);
+            let config: HelperConfig = serde_json::from_value(raw).unwrap();
+            assert_eq!(config.manifest_public_keys, ["test-key=AAAA"]);
+        }
+
+        let mut raw = config_json_for_array_validation();
+        raw["public_keys"] = serde_json::json!(["ok", 7]);
+        assert!(serde_json::from_value::<HelperConfig>(raw).is_err());
     }
 
     #[test]

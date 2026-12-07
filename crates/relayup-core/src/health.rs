@@ -3,9 +3,8 @@ use std::time::Duration;
 
 pub const HEALTH_PROTOCOL: u32 = 2;
 pub const ENV_ENDPOINT: &str = "RELAYUP_HEALTH_ENDPOINT";
-pub const ENV_UPDATE_ID: &str = "RELAYUP_HEALTH_UPDATE_ID";
+pub const ENV_UPDATE_ID: &str = "RELAYUP_UPDATE_ID";
 pub const ENV_NONCE: &str = "RELAYUP_HEALTH_NONCE";
-pub const ENV_BUILD: &str = "RELAYUP_HEALTH_BUILD";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthStatus {
@@ -308,7 +307,7 @@ fn report(status: HealthStatus, build: u64, reason: &str) -> Result<bool> {
         Error::new(
             ErrorCode::InvalidState,
             "health",
-            "health handoff is missing RELAYUP_HEALTH_UPDATE_ID",
+            "health handoff is missing RELAYUP_UPDATE_ID",
         )
     })?;
     let nonce = std::env::var(ENV_NONCE).map_err(|_| {
@@ -318,10 +317,6 @@ fn report(status: HealthStatus, build: u64, reason: &str) -> Result<bool> {
             "health handoff is missing RELAYUP_HEALTH_NONCE",
         )
     })?;
-    let build = std::env::var(ENV_BUILD)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(build);
 
     let request = health_message(
         match status {

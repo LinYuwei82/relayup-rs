@@ -21,6 +21,10 @@ struct Cli {
     version: String,
     #[arg(long)]
     build: u64,
+    /// Build reported to the health endpoint; test-only override when marker
+    /// values intentionally differ from the signed target build.
+    #[arg(long)]
+    health_build: Option<u64>,
     #[arg(long, value_enum, default_value_t = HealthMode::Ready)]
     health_mode: HealthMode,
     #[arg(long, default_value_t = 2_000)]
@@ -57,7 +61,7 @@ fn run() -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let exe = std::env::current_exe()?;
-        let transaction_id = std::env::var("RELAYUP_HEALTH_UPDATE_ID").unwrap_or_default();
+        let transaction_id = std::env::var("RELAYUP_UPDATE_ID").unwrap_or_default();
         let endpoint_nonempty = !std::env::var_os("RELAYUP_HEALTH_ENDPOINT")
             .unwrap_or_default()
             .is_empty() as u8;
@@ -85,15 +89,20 @@ fn run() -> Result<()> {
         )?;
     }
 
+    // C++ applications report their real running build. Tests may keep an
+    // arbitrary `--build` marker to prove argument forwarding, so they pass
+    // the signed target explicitly through this test-only option.
+    let health_build = cli.health_build.unwrap_or(cli.build);
+
     match cli.health_mode {
         HealthMode::Ready => {
-            let reported = health::report_ready(cli.build)?;
+            let reported = health::report_ready(health_build)?;
             if !reported {
                 println!("no health handoff active");
             }
         }
         HealthMode::Failure => {
-            let _ = health::report_failure(cli.build, "demo failure")?;
+            let _ = health::report_failure(health_build, "demo failure")?;
             std::process::exit(2);
         }
         HealthMode::Timeout => {

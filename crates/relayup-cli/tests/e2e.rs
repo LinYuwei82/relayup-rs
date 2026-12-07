@@ -515,11 +515,23 @@ impl Fixture {
 
 fn push_relaunch_args(command: &mut Command, mode: &str, sleep_ms: u64, marker: &Path) {
     let sleep = sleep_ms.to_string();
+    let manifest_path = marker
+        .parent()
+        .expect("fixture root")
+        .join("feed/manifest.payload.json");
+    let target_build = fs::read(manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|manifest| manifest["build"].as_u64())
+        .unwrap_or(2);
+    let health_build = target_build.to_string();
     for arg in [
         "--version",
         "9.9.9",
         "--build",
         "99",
+        "--health-build",
+        health_build.as_str(),
         "--health-mode",
         mode,
         "--sleep-ms",
@@ -1121,6 +1133,8 @@ fn privileged_helper_applies_the_handoff() {
         "9.9.9".to_string(),
         "--build".to_string(),
         "99".to_string(),
+        "--health-build".to_string(),
+        "2".to_string(),
         "--health-mode".to_string(),
         "ready".to_string(),
         "--sleep-ms".to_string(),
@@ -1191,6 +1205,7 @@ fn privileged_helper_applies_the_handoff() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "requires an elevated Administrator token; run explicitly with --ignored"]
 fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
     let fixture = Fixture::new();
     fixture.install_app("1.0.0");
@@ -1207,6 +1222,8 @@ fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
         "9.9.9".to_string(),
         "--build".to_string(),
         "99".to_string(),
+        "--health-build".to_string(),
+        "2".to_string(),
         "--health-mode".to_string(),
         "ready".to_string(),
         "--sleep-ms".to_string(),
@@ -1238,7 +1255,7 @@ fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
             "--allow-insecure-config-owner",
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     // The helper creates its first pipe instance during startup; give it a
@@ -1258,10 +1275,11 @@ fn privileged_helper_applies_the_handoff_over_a_named_pipe() {
 
     let output = command.output().unwrap();
     let _ = helper.kill();
-    let _ = helper.wait();
+    let helper_output = helper.wait_with_output().unwrap();
     assert!(
         output.status.success(),
-        "stdout={}\nstderr={}",
+        "helper stderr={}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&helper_output.stderr),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
