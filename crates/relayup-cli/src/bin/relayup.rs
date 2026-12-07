@@ -8,8 +8,6 @@ use relayup_core::journal::{self, Journal};
 use relayup_core::lock::InstanceLock;
 use relayup_core::manifest::InstallMode;
 use relayup_core::scheduler::AutoCheckScheduler;
-use relayup_core::signature::{KeyPair, Keyring};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,7 +23,7 @@ enum Command {
     /// Generate an Ed25519 release key pair.
     Keygen {
         /// Base path; writes <out>.secret and <out>.public.
-        #[arg(long)]
+        #[arg(long, default_value = "relayup-signing-key")]
         out: PathBuf,
         /// Optional key id; defaults to the public key fingerprint.
         #[arg(long)]
@@ -64,6 +62,13 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         signature: PathBuf,
+    },
+    /// Print the key id derived from a public key or secret key.
+    Keyid {
+        #[arg(long)]
+        public_key: Option<String>,
+        #[arg(long)]
+        key: Option<PathBuf>,
     },
     /// Check a local file feed for an available update.
     Check {
@@ -135,6 +140,8 @@ enum DeltaCommand {
         target: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long, default_value_t = relayup_core::delta::DEFAULT_DELTA_MEMORY_BUDGET)]
+        memory_budget: u64,
     },
     /// Apply a patch to a base file.
     Apply {
@@ -144,7 +151,7 @@ enum DeltaCommand {
         patch: PathBuf,
         #[arg(long)]
         output: PathBuf,
-        #[arg(long, default_value_t = 8589934592)]
+        #[arg(long, default_value_t = relayup_cli::delta_tool::DEFAULT_MAX_OUTPUT)]
         max_output: u64,
     },
 }
@@ -160,19 +167,28 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Keygen { out, id } => keygen(&out, id.as_deref()),
-        Command::Sign { key, input, output } => sign(&key, &input, output.as_deref()),
+        Command::Keygen { out, id } => relayup_cli::sign_tool::keygen(&out, id.as_deref()),
+        Command::Sign { key, input, output } => {
+            relayup_cli::sign_tool::sign(&key, &input, output.as_deref())
+        }
         Command::Seal {
             key,
             input,
             key_id,
             output,
-        } => seal(&key, &input, key_id.as_deref(), output.as_deref()),
+        } => relayup_cli::sign_tool::seal(&key, &input, key_id.as_deref(), output.as_deref()),
         Command::Verify {
             public_keys,
             input,
             signature,
-        } => verify(&public_keys, &input, &signature),
+        } => relayup_cli::sign_tool::verify_many(&public_keys, &input, &signature),
+        Command::Keyid { public_key, key } => {
+            println!(
+                "{}",
+                relayup_cli::sign_tool::keyid(public_key.as_deref(), key.as_deref())?
+            );
+            Ok(())
+        }
         Command::Check {
             trust,
             feed,
@@ -206,92 +222,6 @@ fn run() -> Result<()> {
         }
         Command::Delta { action } => delta(action),
     }
-}
-
-fn keygen(out: &Path, id: Option<&str>) -> Result<()> {
-    let pair = KeyPair::generate();
-    let key_id = id
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| pair.key_id());
-    let public = pair.public_key_base64();
-    let secret = pair.secret_key_base64();
-
-    if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let secret_path = out.with_extension("secret");
-    let public_path = out.with_extension("public");
-    fs::write(&secret_path, format!("{secret}\n"))?;
-    fs::write(&public_path, format!("{public}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600))?;
-    }
-
-    println!("key_id={key_id}");
-    println!("public_key={public}");
-    println!("public_key_spec={key_id}={public}");
-    println!("secret_file={}", secret_path.display());
-    println!("public_file={}", public_path.display());
-    Ok(())
-}
-
-fn sign(key: &Path, input: &Path, output: Option<&Path>) -> Result<()> {
-    let secret = fs::read_to_string(key)?;
-    let pair = KeyPair::from_secret_base64(&secret)?;
-    let message = fs::read(input)?;
-    let signature = pair.sign_bytes(&message);
-    let output = output
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| input.with_extension("sig"));
-    fs::write(&output, format!("{signature}\n"))?;
-    println!("signature_file={}", output.display());
-    println!("key_id={}", pair.key_id());
-    Ok(())
-}
-
-fn verify(public_keys: &[String], input: &Path, signature: &Path) -> Result<()> {
-    let message = fs::read(input)?;
-    let signature = fs::read_to_string(signature)?;
-    let keyring = Keyring::from_specs(public_keys)?;
-    // Detached raw-byte verification: the declared key id only ever comes
-    // from an envelope, so this path verifies against any trusted key.
-    let used = keyring.verify_manifest(&message, &signature, None)?;
-    println!(
-        "{}",
-        serde_json::json!({
-            "ok": true,
-            "key_id": used,
-        })
-    );
-    Ok(())
-}
-
-/// Mirrors the C++ `relayup sign seal`: sign the payload file's exact bytes
-/// and emit the v3 unified envelope. The key_id field is included only when
-/// explicitly requested; an unsealed envelope omits it so every trusted public
-/// key that matches the signature is accepted.
-fn seal(key: &Path, input: &Path, key_id: Option<&str>, output: Option<&Path>) -> Result<()> {
-    let pair = KeyPair::from_secret_base64(&fs::read_to_string(key)?)?;
-    let payload = fs::read(input)?;
-    let signature = pair.sign_bytes(&payload);
-    let envelope = relayup_core::envelope::serialize_envelope(&payload, &signature, key_id)?;
-    match output {
-        Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            fs::write(path, format!("{envelope}\n"))?;
-            println!("envelope_file={}", path.display());
-        }
-        None => println!("{envelope}"),
-    }
-    println!("key_id={}", pair.key_id());
-    Ok(())
 }
 
 fn check(
@@ -480,42 +410,14 @@ fn delta(action: DeltaCommand) -> Result<()> {
             base,
             target,
             output,
-        } => {
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            relayup_core::delta::create_file(&base, &target, &output)?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "patch": output,
-                    "size": fs::metadata(&output)?.len(),
-                    "base_sha256": relayup_core::hash::sha256_file(&base)?,
-                    "target_sha256": relayup_core::hash::sha256_file(&target)?,
-                })
-            );
-            Ok(())
-        }
+            memory_budget,
+        } => relayup_cli::delta_tool::make(&base, &target, &output, memory_budget),
         DeltaCommand::Apply {
             base,
             patch,
             output,
             max_output,
-        } => {
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            relayup_core::delta::apply_file(&base, &patch, &output, max_output)?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "output": output,
-                    "size": fs::metadata(&output)?.len(),
-                    "sha256": relayup_core::hash::sha256_file(&output)?,
-                })
-            );
-            Ok(())
-        }
+        } => relayup_cli::delta_tool::apply(&base, &patch, &output, max_output),
     }
 }
 

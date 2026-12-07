@@ -860,6 +860,7 @@ dependencies = [
 name = "relayup-cli"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "flate2",
  "libc",

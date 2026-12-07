@@ -20,6 +20,14 @@ name = "relayup-updater"
 path = "src/bin/relayup-updater.rs"
 
 [[bin]]
+name = "relayup-sign"
+path = "src/bin/relayup-sign.rs"
+
+[[bin]]
+name = "relayup-delta"
+path = "src/bin/relayup-delta.rs"
+
+[[bin]]
 name = "relayup-demo-app"
 path = "src/bin/relayup-demo-app.rs"
 
@@ -39,6 +47,7 @@ path = "src/bin/relayup-service.rs"
 relayup-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
