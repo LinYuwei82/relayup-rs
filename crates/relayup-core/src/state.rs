@@ -65,12 +65,19 @@ pub fn write_applied_build(path: &Path, state: &AppliedBuildState) -> Result<()>
     write_atomic(path, &bytes)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ProductState {
-    #[serde(default)]
+    /// Legacy name for the highest build ever seen by this product.
+    #[serde(default, alias = "highest_seen_build")]
     pub highest_build: u64,
     #[serde(default)]
     pub device_id: String,
+    #[serde(default)]
+    pub highest_version: String,
+    #[serde(default)]
+    pub skipped_build: u64,
+    #[serde(default)]
+    pub skipped_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -82,9 +89,17 @@ pub struct UpdateState {
 #[derive(Deserialize, Default)]
 struct RawState {
     #[serde(default)]
+    product: String,
+    #[serde(default)]
     device_id: String,
     #[serde(default)]
     highest_build: u64,
+    #[serde(default)]
+    highest_version: String,
+    #[serde(default)]
+    skipped_build: u64,
+    #[serde(default)]
+    skipped_version: String,
     #[serde(default)]
     products: BTreeMap<String, ProductState>,
 }
@@ -98,21 +113,55 @@ pub fn load_or_init(
     product: &str,
     device_id: Option<String>,
 ) -> Result<UpdateState> {
-    let path = state_path(work_root);
-    let raw: RawState = fs_read(&path)?.unwrap_or_default();
+    load_or_init_at(&state_path(work_root), product, device_id)
+}
+
+pub fn load_or_init_at(
+    path: &Path,
+    product: &str,
+    device_id: Option<String>,
+) -> Result<UpdateState> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "state",
+            "update-state path is empty; downgrade protection cannot be disabled silently",
+        ));
+    }
+    let raw: RawState = fs_read(path)?.unwrap_or_default();
     let mut state = UpdateState {
         products: raw.products,
     };
-    // Migrate the pre-product format by assigning its fields to the product
-    // that is checking now. The next save rewrites the file in the new shape.
-    if state.products.is_empty() && (!raw.device_id.trim().is_empty() || raw.highest_build > 0) {
-        state.products.insert(
-            product.to_string(),
-            ProductState {
-                highest_build: raw.highest_build,
-                device_id: raw.device_id,
-            },
-        );
+    // Migrate the C++/pre-product top-level format. A top-level mirror with a
+    // product name is imported only for that product; an unlabelled legacy row
+    // belongs to whichever product is checking now.
+    let legacy_product = if raw.product.trim().is_empty() {
+        product
+    } else {
+        raw.product.as_str()
+    };
+    if !raw.device_id.trim().is_empty()
+        || raw.highest_build > 0
+        || !raw.highest_version.is_empty()
+        || raw.skipped_build > 0
+    {
+        let entry = state
+            .products
+            .entry(legacy_product.to_string())
+            .or_default();
+        if raw.highest_build > entry.highest_build {
+            entry.highest_build = raw.highest_build;
+        }
+        if !raw.highest_version.is_empty() {
+            entry.highest_version = raw.highest_version;
+        }
+        if !raw.device_id.trim().is_empty() {
+            entry.device_id = raw.device_id;
+        }
+        if raw.skipped_build > 0 {
+            entry.skipped_build = raw.skipped_build;
+            entry.skipped_version = raw.skipped_version;
+        }
     }
     let entry = state.products.entry(product.to_string()).or_default();
     if let Some(device_id) = device_id.filter(|value| !value.trim().is_empty()) {
@@ -125,9 +174,46 @@ pub fn load_or_init(
 }
 
 pub fn save(work_root: &Path, state: &UpdateState) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(state)
+    save_at(&state_path(work_root), state)
+}
+
+pub fn save_at(path: &Path, state: &UpdateState) -> Result<()> {
+    save_product_at(path, state, None)
+}
+
+pub fn save_product_at(path: &Path, state: &UpdateState, product: Option<&str>) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "state",
+            "update-state path is empty",
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut wire = serde_json::to_value(state)
         .map_err(|error| Error::new(ErrorCode::InvalidState, "state", error.to_string()))?;
-    write_atomic(&state_path(work_root), &bytes)
+    if let Some(product) = product {
+        if let Some(entry) = state.products.get(product) {
+            let object = wire.as_object_mut().expect("state serializes as object");
+            object.insert("product".to_string(), product.into());
+            object.insert("device_id".to_string(), entry.device_id.clone().into());
+            object.insert("highest_build".to_string(), entry.highest_build.into());
+            object.insert(
+                "highest_version".to_string(),
+                entry.highest_version.clone().into(),
+            );
+            object.insert("skipped_build".to_string(), entry.skipped_build.into());
+            object.insert(
+                "skipped_version".to_string(),
+                entry.skipped_version.clone().into(),
+            );
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&wire)
+        .map_err(|error| Error::new(ErrorCode::InvalidState, "state", error.to_string()))?;
+    write_atomic(path, &bytes)
 }
 
 fn fs_read(path: &Path) -> Result<Option<RawState>> {
@@ -221,6 +307,31 @@ mod tests {
         assert_eq!(state.products["demo"].device_id, "legacy-device");
         assert_eq!(state.products["demo"].highest_build, 5);
         assert!(!state.products.contains_key("other"));
+    }
+
+    #[test]
+    fn top_level_cpp_state_and_rust_mirror_roundtrip() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            state_path(root.path()),
+            br#"{"highest_build":8,"highest_version":"2.0.8","skipped_build":7,"skipped_version":"2.0.7"}"#,
+        )
+        .unwrap();
+        let mut state = load_or_init(root.path(), "demo", None).unwrap();
+        let product = state.products.get_mut("demo").unwrap();
+        product.device_id = "device".to_string();
+        save_product_at(&state_path(root.path()), &state, Some("demo")).unwrap();
+        let wire: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_path(root.path())).unwrap()).unwrap();
+        assert_eq!(wire["product"], "demo");
+        assert_eq!(wire["highest_build"], 8);
+        assert_eq!(wire["highest_version"], "2.0.8");
+        assert_eq!(wire["skipped_build"], 7);
+        assert_eq!(wire["skipped_version"], "2.0.7");
+        assert_eq!(wire["device_id"], "device");
+
+        let reopened = load_or_init(root.path(), "demo", None).unwrap();
+        assert_eq!(reopened.products["demo"], state.products["demo"]);
     }
 
     #[test]

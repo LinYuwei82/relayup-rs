@@ -1,11 +1,12 @@
 use crate::envelope::MAX_ENVELOPE_BYTES;
 use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::{
-    copy_file_limited, copy_tree_limited, read_regular_limited, remove_any, safe_join,
+    copy_file_limited_cancellable, copy_tree_limited_cancellable, read_regular_limited, remove_any,
+    safe_join,
 };
 use crate::hash::{sha256_file, sha256_tree};
 use crate::manifest::{Artifact, InstallMode, Manifest};
-use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
+use crate::provider::{CancelToken, ManifestBundle, ProgressCallback, StageLimits, UpdateProvider};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,8 @@ impl FileProvider {
         artifact: &Artifact,
         staging_root: &Path,
         limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
     ) -> Result<PathBuf> {
         let source = safe_join(&self.root, &artifact.url)?;
         let archive_name = Path::new(&artifact.url)
@@ -57,7 +60,20 @@ impl FileProvider {
         let destination = staging_root.join("payload");
         fs::create_dir_all(staging_root)?;
         remove_any(&destination)?;
-        copy_file_limited(&source, &archive_path, limits.max_bytes)?;
+        let expected = if artifact.size > 0 {
+            artifact.size
+        } else {
+            fs::metadata(&source)?.len()
+        };
+        copy_file_limited_cancellable(
+            &source,
+            &archive_path,
+            limits.max_bytes,
+            Some(token),
+            &|done| {
+                progress(done, expected);
+            },
+        )?;
         if artifact.size != 0 {
             let actual = fs::metadata(&archive_path)?.len();
             if actual != artifact.size {
@@ -72,6 +88,7 @@ impl FileProvider {
                 ));
             }
         }
+        token.check("stage")?;
         crate::archive::unpack(
             &archive_path,
             &destination,
@@ -79,6 +96,7 @@ impl FileProvider {
             limits.max_files,
             artifact.expanded_size,
         )?;
+        token.check("verify")?;
         let actual = sha256_tree(&destination)?;
         if actual != artifact.sha256 {
             let _ = remove_any(&destination);
@@ -159,6 +177,11 @@ impl FileProvider {
 
 impl UpdateProvider for FileProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
+        self.fetch_manifest_with_context(&CancelToken::new())
+    }
+
+    fn fetch_manifest_with_context(&self, token: &CancelToken) -> Result<ManifestBundle> {
+        token.check("check")?;
         let path = self.root.join("manifest.json");
         // manifest.json is the v3 unified envelope; the envelope text is
         // capped by MAX_ENVELOPE_BYTES and the decoded payload by the
@@ -181,8 +204,26 @@ impl UpdateProvider for FileProvider {
         staging_root: &Path,
         limits: StageLimits,
     ) -> Result<PathBuf> {
+        self.stage_artifact_with_context(
+            artifact,
+            staging_root,
+            limits,
+            &CancelToken::new(),
+            &crate::provider::noop_progress(),
+        )
+    }
+
+    fn stage_artifact_with_context(
+        &self,
+        artifact: &Artifact,
+        staging_root: &Path,
+        limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
+    ) -> Result<PathBuf> {
+        token.check("download")?;
         if artifact.archive {
-            return self.stage_archive(artifact, staging_root, limits);
+            return self.stage_archive(artifact, staging_root, limits, token, progress);
         }
         let source = safe_join(&self.root, &artifact.url)?;
         let destination = staging_root.join("payload");
@@ -205,7 +246,15 @@ impl UpdateProvider for FileProvider {
                         format!("tree payload {} is not a directory", source.display()),
                     ));
                 }
-                copy_tree_limited(&source, &destination, limits.max_bytes, limits.max_files)?;
+                copy_tree_limited_cancellable(
+                    &source,
+                    &destination,
+                    limits.max_bytes,
+                    limits.max_files,
+                    Some(token),
+                    progress,
+                )?;
+                token.check("verify")?;
                 let actual = sha256_tree(&destination)?;
                 if actual != artifact.sha256 {
                     let _ = remove_any(&destination);
@@ -220,7 +269,18 @@ impl UpdateProvider for FileProvider {
                 }
             }
             InstallMode::File => {
-                let copied = copy_file_limited(&source, &destination, limits.max_bytes)?;
+                let expected = if artifact.size > 0 {
+                    artifact.size
+                } else {
+                    fs::metadata(&source)?.len()
+                };
+                let copied = copy_file_limited_cancellable(
+                    &source,
+                    &destination,
+                    limits.max_bytes,
+                    Some(token),
+                    &|done| progress(done, expected),
+                )?;
                 if copied != artifact.size {
                     let _ = remove_any(&destination);
                     return Err(Error::new(
@@ -232,6 +292,7 @@ impl UpdateProvider for FileProvider {
                         ),
                     ));
                 }
+                token.check("verify")?;
                 let actual = sha256_file(&destination)?;
                 if actual != artifact.sha256 {
                     let _ = remove_any(&destination);

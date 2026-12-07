@@ -231,6 +231,19 @@ pub fn sanitize_nonce(nonce: &str) -> String {
 }
 
 pub fn copy_file_limited(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> {
+    copy_file_limited_cancellable(src, dst, max_bytes, None, &|_| {})
+}
+
+pub fn copy_file_limited_cancellable(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    token: Option<&crate::provider::CancelToken>,
+    progress: &dyn Fn(u64),
+) -> Result<u64> {
+    if let Some(token) = token {
+        token.check("materialize")?;
+    }
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         return Err(Error::new(
@@ -261,12 +274,46 @@ pub fn copy_file_limited(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> 
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(src, dst)?;
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create(dst)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        if let Some(token) = token {
+            token.check("materialize")?;
+        }
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+        progress(copied);
+    }
+    output.sync_all()?;
     copy_permissions(src, dst)?;
-    Ok(meta.len())
+    Ok(copied)
 }
 
 pub fn copy_tree_limited(src: &Path, dst: &Path, max_bytes: u64, max_files: u64) -> Result<u64> {
+    copy_tree_limited_cancellable(
+        src,
+        dst,
+        max_bytes,
+        max_files,
+        None,
+        &crate::provider::noop_progress(),
+    )
+}
+
+pub fn copy_tree_limited_cancellable(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+    max_files: u64,
+    token: Option<&crate::provider::CancelToken>,
+    progress: &crate::provider::ProgressCallback,
+) -> Result<u64> {
     // payload 根本身必须是真实目录，避免把复制带出 staging/安装目录。
     let root_meta = fs::symlink_metadata(src)?;
     if root_meta.file_type().is_symlink() {
@@ -281,22 +328,31 @@ pub fn copy_tree_limited(src: &Path, dst: &Path, max_bytes: u64, max_files: u64)
     }
     let mut state = CopyState {
         bytes: 0,
+        copied_bytes: 0,
         files: 0,
         max_bytes,
         max_files,
+        token,
+        progress,
     };
     copy_tree_inner(src, dst, src, &mut state)?;
     Ok(state.bytes)
 }
 
-struct CopyState {
+struct CopyState<'a> {
     bytes: u64,
+    copied_bytes: u64,
     files: u64,
     max_bytes: u64,
     max_files: u64,
+    token: Option<&'a crate::provider::CancelToken>,
+    progress: &'a crate::provider::ProgressCallback,
 }
 
-fn copy_tree_inner(src: &Path, dst: &Path, root: &Path, state: &mut CopyState) -> Result<()> {
+fn copy_tree_inner(src: &Path, dst: &Path, root: &Path, state: &mut CopyState<'_>) -> Result<()> {
+    if let Some(token) = state.token {
+        token.check("materialize")?;
+    }
     let meta = fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         if !crate::links::PAYLOAD_SYMLINKS_ALLOWED {
@@ -360,8 +416,13 @@ fn copy_tree_inner(src: &Path, dst: &Path, root: &Path, state: &mut CopyState) -
             format!("payload exceeds {} bytes", state.max_bytes),
         ));
     }
-    fs::copy(src, dst)?;
-    copy_permissions(src, dst)?;
+    let token = state.token;
+    let base = state.copied_bytes;
+    let progress = state.progress;
+    let copied = copy_file_limited_cancellable(src, dst, state.max_bytes, token, &|done| {
+        progress(base + done, state.bytes);
+    })?;
+    state.copied_bytes = base + copied;
     Ok(())
 }
 

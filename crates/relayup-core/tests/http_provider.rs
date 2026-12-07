@@ -2,14 +2,14 @@ use relayup_core::delta;
 use relayup_core::error::ErrorCode;
 use relayup_core::hash::sha256_bytes;
 use relayup_core::provider::http::HttpProvider;
-use relayup_core::provider::StageLimits;
 use relayup_core::provider::UpdateProvider;
+use relayup_core::provider::{CancelToken, StageLimits};
 use relayup_core::signature::{KeyPair, Keyring};
 use relayup_core::UpdateManager;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -330,8 +330,141 @@ fn http_feed_checks_and_stages_a_file() {
     let (manager, _work) = manager(&server, &feed);
 
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
-    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    let progress_done = Arc::new(AtomicU64::new(0));
+    let progress_total = Arc::new(AtomicU64::new(0));
+    let done = Arc::clone(&progress_done);
+    let total = Arc::clone(&progress_total);
+    let callback: relayup_core::ProgressCallback = Arc::new(move |current, expected| {
+        done.store(current, Ordering::SeqCst);
+        total.store(expected, Ordering::SeqCst);
+    });
+    let staged = manager
+        .stage_with_context(
+            &checked,
+            None,
+            StageLimits::default(),
+            &CancelToken::new(),
+            &callback,
+        )
+        .unwrap();
     assert_eq!(std::fs::read(&staged.payload).unwrap(), payload);
+    assert_eq!(progress_done.load(Ordering::SeqCst), payload.len() as u64);
+    assert_eq!(progress_total.load(Ordering::SeqCst), payload.len() as u64);
+}
+
+#[test]
+fn http_cancelled_download_stops_and_later_check_gets_a_fresh_token() {
+    let payload = vec![7u8; 4 * 1024 * 1024];
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let manifest = feed.manifest.clone();
+    let first_chunk = Arc::new(AtomicBool::new(false));
+    let server_first_chunk = Arc::clone(&first_chunk);
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().take(3) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            if request.starts_with("GET /feed/manifest.json") {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    manifest.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.write_all(&manifest).unwrap();
+                continue;
+            }
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(header.as_bytes());
+            let chunk = vec![7u8; 16 * 1024];
+            for _ in 0..256 {
+                server_first_chunk.store(true, Ordering::SeqCst);
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                if stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    let provider =
+        HttpProvider::new(format!("http://127.0.0.1:{port}/feed/manifest.json")).unwrap();
+    let (manager, _work) = manager_with(provider, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    let error = manager
+        .stage_with_context(
+            &checked,
+            None,
+            StageLimits::default(),
+            &token,
+            &(Arc::new(|_, _| {}) as relayup_core::ProgressCallback),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+
+    // Re-check to leave Available, then cancel a real slow download from
+    // another thread. The HTTP read loop observes the flag between chunks.
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let cancelled_manager = Arc::new(manager);
+    let canceller = {
+        let manager = Arc::clone(&cancelled_manager);
+        std::thread::spawn(move || {
+            while !first_chunk.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            manager.cancel();
+        })
+    };
+    let started = Instant::now();
+    let error = cancelled_manager
+        .stage(&checked, StageLimits::default())
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        cancelled_manager.state(),
+        relayup_core::UpdateState::Cancelled
+    );
+    canceller.join().unwrap();
+    drop(cancelled_manager);
+    server.join().unwrap();
+}
+
+#[test]
+fn repeated_stage_is_rejected_from_staged_state() {
+    let payload = b"repeat stage".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let staged = manager.stage(&checked, StageLimits::default()).unwrap();
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(staged.payload.is_file());
+}
+
+#[test]
+fn skip_invalidates_previous_manifest_binding() {
+    let payload = b"skip binding".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let server = TestServer::start(route_feed(Arc::clone(&feed)));
+    let (manager, _work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    manager.skip(2, "2.0.0").unwrap();
+    let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidState);
 }
 
 #[test]

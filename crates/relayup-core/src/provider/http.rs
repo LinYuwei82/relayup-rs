@@ -3,7 +3,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil::safe_relative_path;
 use crate::hash::sha256_file;
 use crate::manifest::{Artifact, InstallMode, Manifest};
-use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
+use crate::provider::{CancelToken, ManifestBundle, ProgressCallback, StageLimits, UpdateProvider};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -94,18 +94,22 @@ impl HttpProvider {
 
     /// 小响应体（manifest / 签名）走与 C++ 相同的重试预算：
     /// 请求失败与响应体读取失败共用 MAX_ATTEMPTS。
-    fn fetch_body(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    fn fetch_body(&self, url: &str, max_bytes: u64, token: &CancelToken) -> Result<Vec<u8>> {
         let mut attempt = 0;
         loop {
+            token.check("check")?;
             attempt += 1;
             let result = self
                 .fetch_once(url, None)
-                .and_then(|response| self.read_capped(response, max_bytes));
+                .and_then(|response| self.read_capped(response, max_bytes, token));
             match result {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) => {
+                    if error.code == ErrorCode::Cancelled {
+                        return Err(error);
+                    }
                     if error.retryable && attempt < MAX_ATTEMPTS {
-                        std::thread::sleep(retry_delay(attempt));
+                        sleep_cancellable(retry_delay(attempt), token)?;
                         continue;
                     }
                     return Err(error);
@@ -114,7 +118,12 @@ impl HttpProvider {
         }
     }
 
-    fn read_capped(&self, response: ureq::Response, max_bytes: u64) -> Result<Vec<u8>> {
+    fn read_capped(
+        &self,
+        response: ureq::Response,
+        max_bytes: u64,
+        token: &CancelToken,
+    ) -> Result<Vec<u8>> {
         if let Some(length) = response
             .header("content-length")
             .and_then(|value| value.parse::<u64>().ok())
@@ -129,14 +138,22 @@ impl HttpProvider {
         }
         let mut reader = response.into_reader().take(max_bytes + 1);
         let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).map_err(|error| {
-            Error::new(
-                ErrorCode::Network,
-                "http",
-                format!("failed to read response body: {error}"),
-            )
-            .retryable()
-        })?;
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            token.check("check")?;
+            let read = reader.read(&mut buffer).map_err(|error| {
+                Error::new(
+                    ErrorCode::Network,
+                    "http",
+                    format!("failed to read response body: {error}"),
+                )
+                .retryable()
+            })?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
         if bytes.len() as u64 > max_bytes {
             return Err(Error::new(
                 ErrorCode::InvalidManifest,
@@ -147,6 +164,7 @@ impl HttpProvider {
         Ok(bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn download(
         &self,
         url: &str,
@@ -154,7 +172,10 @@ impl HttpProvider {
         expected_size: u64,
         expected_sha256: Option<&str>,
         max_bytes: u64,
+        token: &CancelToken,
+        progress: &ProgressCallback,
     ) -> Result<()> {
+        token.check("download")?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -168,19 +189,37 @@ impl HttpProvider {
 
         let mut attempt = 0;
         loop {
+            token.check("download")?;
             attempt += 1;
             let offset = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
+            progress(offset, expected_size);
             let response = match self.fetch_once(url, (offset > 0).then_some(offset)) {
                 Ok(response) => response,
                 Err(error) => {
+                    if error.code == ErrorCode::Cancelled {
+                        return Err(error);
+                    }
                     if error.retryable && attempt < MAX_ATTEMPTS {
-                        std::thread::sleep(retry_delay(attempt));
+                        sleep_cancellable(retry_delay(attempt), token)?;
                         continue;
                     }
                     return Err(error);
                 }
             };
             let status = response.status();
+            let total = expected_size.max(
+                response
+                    .header("content-length")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|length| {
+                        if status == 206 {
+                            offset + length
+                        } else {
+                            length
+                        }
+                    })
+                    .unwrap_or(0),
+            );
             let append = status == 206 && offset > 0;
             let mut options = fs::OpenOptions::new();
             options.create(true);
@@ -191,18 +230,28 @@ impl HttpProvider {
             }
             let mut file = options.open(&part)?;
             let mut written = if append { offset } else { 0 };
-            let copy_result =
-                copy_body(&mut response.into_reader(), &mut file, &mut written, limit);
+            let copy_result = copy_body(
+                &mut response.into_reader(),
+                &mut file,
+                &mut written,
+                limit,
+                token,
+                &|done| progress(done, total),
+            );
             let _ = file.sync_all();
             drop(file);
             if let Err(error) = copy_result {
+                if error.code == ErrorCode::Cancelled {
+                    return Err(error);
+                }
                 if error.retryable && attempt < MAX_ATTEMPTS {
-                    std::thread::sleep(retry_delay(attempt));
+                    sleep_cancellable(retry_delay(attempt), token)?;
                     continue;
                 }
                 return Err(error);
             }
 
+            token.check("verify")?;
             let actual_size = fs::metadata(&part)?.len();
             if expected_size != 0 && actual_size != expected_size {
                 let _ = fs::remove_file(&part);
@@ -213,6 +262,7 @@ impl HttpProvider {
                 ));
             }
             if let Some(expected) = expected_sha256 {
+                token.check("verify")?;
                 let actual = sha256_file(&part)?;
                 if actual != expected {
                     let _ = fs::remove_file(&part);
@@ -233,6 +283,8 @@ impl HttpProvider {
         artifact: &Artifact,
         staging_root: &Path,
         limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
     ) -> Result<PathBuf> {
         let archive_name = Path::new(&artifact.url)
             .file_name()
@@ -242,8 +294,18 @@ impl HttpProvider {
         let destination = staging_root.join("payload");
         let mut last_error = None;
         for url in self.artifact_urls(artifact)? {
-            match self.download(&url, &archive_path, artifact.size, None, limits.max_bytes) {
+            token.check("download")?;
+            match self.download(
+                &url,
+                &archive_path,
+                artifact.size,
+                None,
+                limits.max_bytes,
+                token,
+                progress,
+            ) {
                 Ok(()) => {
+                    token.check("stage")?;
                     crate::fsutil::remove_any(&destination)?;
                     crate::archive::unpack(
                         &archive_path,
@@ -252,6 +314,7 @@ impl HttpProvider {
                         limits.max_files,
                         artifact.expanded_size,
                     )?;
+                    token.check("verify")?;
                     let actual = crate::hash::sha256_tree(&destination)?;
                     if actual != artifact.sha256 {
                         let _ = crate::fsutil::remove_any(&destination);
@@ -267,7 +330,12 @@ impl HttpProvider {
                     }
                     return Ok(destination);
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if error.code == ErrorCode::Cancelled {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| {
@@ -284,10 +352,13 @@ impl HttpProvider {
         artifact: &Artifact,
         staging_root: &Path,
         limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
     ) -> Result<PathBuf> {
+        token.check("download")?;
         fs::create_dir_all(staging_root)?;
         if artifact.archive {
-            return self.fetch_archive(artifact, staging_root, limits);
+            return self.fetch_archive(artifact, staging_root, limits, token, progress);
         }
         if artifact.install_mode != InstallMode::File {
             return Err(Error::new(
@@ -299,14 +370,18 @@ impl HttpProvider {
         let destination = staging_root.join("payload");
         let mut last_error = None;
         for url in self.artifact_urls(artifact)? {
+            token.check("download")?;
             match self.download(
                 &url,
                 &destination,
                 artifact.size,
                 Some(&artifact.sha256),
                 limits.max_bytes,
+                token,
+                progress,
             ) {
                 Ok(()) => {
+                    token.check("verify")?;
                     // HTTP does not carry Unix modes; a file payload is the
                     // executable that will be relaunched, so make it runnable.
                     #[cfg(unix)]
@@ -320,7 +395,12 @@ impl HttpProvider {
                     }
                     return Ok(destination);
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if error.code == ErrorCode::Cancelled {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| {
@@ -364,6 +444,8 @@ impl HttpProvider {
         base: &Path,
         staging_root: &Path,
         limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
     ) -> Result<Option<PathBuf>> {
         if artifact.install_mode != InstallMode::File
             || artifact.deltas.is_empty()
@@ -387,13 +469,22 @@ impl HttpProvider {
                 Err(_) => continue,
             };
             let patch_path = staging_root.join(format!("delta-{index}.rldp2"));
-            if self
-                .download(&url, &patch_path, delta.size, None, limits.max_bytes)
-                .is_err()
-            {
+            if let Err(error) = self.download(
+                &url,
+                &patch_path,
+                delta.size,
+                None,
+                limits.max_bytes,
+                token,
+                progress,
+            ) {
+                if error.code == ErrorCode::Cancelled {
+                    return Err(error);
+                }
                 let _ = fs::remove_file(&patch_path);
                 continue;
             }
+            token.check("verify")?;
             let destination = staging_root.join("payload");
             let _ = crate::fsutil::remove_any(&destination);
             match crate::delta::apply_file(base, &patch_path, &destination, limits.max_bytes) {
@@ -428,10 +519,14 @@ impl HttpProvider {
 
 impl UpdateProvider for HttpProvider {
     fn fetch_manifest(&self) -> Result<ManifestBundle> {
+        self.fetch_manifest_with_context(&CancelToken::new())
+    }
+
+    fn fetch_manifest_with_context(&self, token: &CancelToken) -> Result<ManifestBundle> {
         // The manifest URL serves the v3 unified envelope; the envelope text
         // is capped by MAX_ENVELOPE_BYTES and the decoded payload by the
         // manifest cap inside the parser.
-        let envelope_text = self.fetch_body(&self.manifest_url, MAX_ENVELOPE_BYTES)?;
+        let envelope_text = self.fetch_body(&self.manifest_url, MAX_ENVELOPE_BYTES, token)?;
         let envelope = crate::envelope::parse_envelope(&envelope_text)?;
         let manifest = Manifest::parse(&envelope.payload)?;
         manifest.validate()?;
@@ -450,8 +545,28 @@ impl UpdateProvider for HttpProvider {
         staging_root: &Path,
         limits: StageLimits,
     ) -> Result<Option<PathBuf>> {
+        self.stage_delta_with_context(
+            artifact,
+            base,
+            staging_root,
+            limits,
+            &CancelToken::new(),
+            &crate::provider::noop_progress(),
+        )
+    }
+
+    fn stage_delta_with_context(
+        &self,
+        artifact: &Artifact,
+        base: &Path,
+        staging_root: &Path,
+        limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
+    ) -> Result<Option<PathBuf>> {
+        token.check("download")?;
         fs::create_dir_all(staging_root)?;
-        self.stage_delta_from_http(artifact, base, staging_root, limits)
+        self.stage_delta_from_http(artifact, base, staging_root, limits, token, progress)
     }
 
     fn stage_artifact(
@@ -460,7 +575,24 @@ impl UpdateProvider for HttpProvider {
         staging_root: &Path,
         limits: StageLimits,
     ) -> Result<PathBuf> {
-        self.stage_from_http(artifact, staging_root, limits)
+        self.stage_artifact_with_context(
+            artifact,
+            staging_root,
+            limits,
+            &CancelToken::new(),
+            &crate::provider::noop_progress(),
+        )
+    }
+
+    fn stage_artifact_with_context(
+        &self,
+        artifact: &Artifact,
+        staging_root: &Path,
+        limits: StageLimits,
+        token: &CancelToken,
+        progress: &ProgressCallback,
+    ) -> Result<PathBuf> {
+        self.stage_from_http(artifact, staging_root, limits, token, progress)
     }
 }
 
@@ -512,9 +644,12 @@ fn copy_body(
     file: &mut fs::File,
     written: &mut u64,
     limit: u64,
+    token: &CancelToken,
+    progress: &dyn Fn(u64),
 ) -> Result<()> {
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        token.check("download")?;
         let read = reader.read(&mut buffer).map_err(|error| {
             Error::new(
                 ErrorCode::Network,
@@ -542,6 +677,19 @@ fn copy_body(
             };
             Error::new(code, "http", format!("failed to write download: {error}"))
         })?;
+        progress(*written);
+    }
+}
+
+fn sleep_cancellable(duration: Duration, token: &CancelToken) -> Result<()> {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        token.check("http")?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 

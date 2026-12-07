@@ -1763,7 +1763,7 @@ fn unauthorized_preserved_request_fails_before_any_swap() {
 
     // Stage and prepare a valid request with `data.txt` without spawning an
     // updater, then recover it with an empty trusted ceiling.
-    let checked = {
+    let (manager, checked) = {
         let provider = relayup_core::provider::file::FileProvider::new(&fixture.feed).unwrap();
         let keyring =
             relayup_core::signature::Keyring::from_specs(std::slice::from_ref(&fixture.spec))
@@ -1777,7 +1777,8 @@ fn unauthorized_preserved_request_fails_before_any_swap() {
             None,
         )
         .unwrap();
-        manager.check("1.0.0", 1).unwrap().checked.unwrap()
+        let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+        (manager, checked)
     };
     let policy = relayup_core::policy::ApplyPolicy {
         product: "demo".into(),
@@ -1795,21 +1796,6 @@ fn unauthorized_preserved_request_fails_before_any_swap() {
         relaunch_in_active_session: false,
         #[cfg(windows)]
         relaunch_token: std::ptr::null_mut(),
-    };
-    let manager = {
-        let provider = relayup_core::provider::file::FileProvider::new(&fixture.feed).unwrap();
-        let keyring =
-            relayup_core::signature::Keyring::from_specs(std::slice::from_ref(&fixture.spec))
-                .unwrap();
-        relayup_core::UpdateManager::new(
-            "demo",
-            "stable",
-            &fixture.work,
-            Box::new(provider),
-            keyring,
-            None,
-        )
-        .unwrap()
     };
     let staged = manager
         .stage(&checked, relayup_cli::common::stage_limits(&policy))
