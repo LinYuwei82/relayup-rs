@@ -17,6 +17,9 @@ ed25519-dalek.workspace = true
 rand.workspace = true
 fs2.workspace = true
 ureq.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-native-certs.workspace = true
 url.workspace = true
 flate2.workspace = true
 tar.workspace = true
@@ -30,3 +33,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

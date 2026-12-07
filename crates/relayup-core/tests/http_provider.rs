@@ -1,7 +1,9 @@
 use relayup_core::delta;
 use relayup_core::error::ErrorCode;
 use relayup_core::hash::sha256_bytes;
-use relayup_core::provider::http::HttpProvider;
+use relayup_core::provider::http::{
+    HttpProvider, HttpProviderOptions, ProxyConfig, ProxyMode, TlsPolicy,
+};
 use relayup_core::provider::UpdateProvider;
 use relayup_core::provider::{CancelToken, StageLimits};
 use relayup_core::signature::{KeyPair, Keyring};
@@ -18,9 +20,11 @@ struct Response {
     status: u16,
     declared_len: Option<usize>,
     body: Vec<u8>,
+    headers: Vec<(String, String)>,
 }
 
 type Handler = Arc<dyn Fn(usize, &str, Option<u64>) -> Response + Send + Sync>;
+type RequestLog = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
 
 // 自签名测试证书（CN=localhost，10 年有效），仅用于制造真实的 TLS 校验失败。
 const TEST_TLS_CERT_DER_B64: &str = "MIIBWzCCAQKgAwIBAgIUI9WC9CXYoOg1V+OrM6iis99AXNMwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMTIzMTkyMVoXDTM2MTEyODIzMTkyMVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy1K8ST9pF12kKWLCbbHbb3+kkFu/Usi45kWvU9vI9/LF0gkEIcAsEa+C8Z7a+6mzFJolE0cW7CqSWReTV0BLnaMyMDAwHQYDVR0OBBYEFOA6gZZPShNyGvnWRtbNkZ5BWb+NMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgF/JojIhAB4JEJE3N6ExYIUQRWHXMuQr9YwyHr0eIEYsCIEfscElwlGbLY1UP7PYLLRLxvce3/tfafiggUD4nPyWT";
@@ -76,6 +80,10 @@ struct TestServer {
 
 impl TestServer {
     fn start(handler: Handler) -> Self {
+        Self::start_with_log(handler, None)
+    }
+
+    fn start_with_log(handler: Handler, request_log: Option<RequestLog>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -88,7 +96,7 @@ impl TestServer {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let index = counter.fetch_add(1, Ordering::SeqCst);
-                        serve(stream, &handler, index);
+                        serve(stream, &handler, index, request_log.as_ref());
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -114,7 +122,7 @@ impl Drop for TestServer {
     }
 }
 
-fn serve(mut stream: TcpStream, handler: &Handler, index: usize) {
+fn serve(mut stream: TcpStream, handler: &Handler, index: usize, request_log: Option<&RequestLog>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
@@ -122,15 +130,24 @@ fn serve(mut stream: TcpStream, handler: &Handler, index: usize) {
         return;
     }
     let mut range = None;
+    let mut headers = Vec::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
             break;
         }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
         let lower = line.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("range: bytes=") {
             range = value.trim().trim_end_matches('-').parse::<u64>().ok();
         }
+    }
+    if let Some(log) = request_log {
+        log.lock()
+            .unwrap()
+            .push((request_line.trim().to_string(), headers));
     }
     let path = request_line
         .split_whitespace()
@@ -142,10 +159,14 @@ fn serve(mut stream: TcpStream, handler: &Handler, index: usize) {
         .to_string();
     let response = handler(index, &path, range);
     let declared = response.declared_len.unwrap_or(response.body.len());
-    let header = format!(
-        "HTTP/1.1 {} OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n",
+    let mut header = format!(
+        "HTTP/1.1 {} Status\r\nContent-Length: {declared}\r\nConnection: close\r\n",
         response.status
     );
+    for (name, value) in &response.headers {
+        header.push_str(&format!("{name}: {value}\r\n"));
+    }
+    header.push_str("\r\n");
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&response.body);
     let _ = stream.flush();
@@ -232,7 +253,19 @@ fn build_feed_with(
 }
 
 fn manager(server: &TestServer, feed: &Feed) -> (UpdateManager, tempfile::TempDir) {
-    let provider = HttpProvider::new(format!("{}/feed/manifest.json", server.base)).unwrap();
+    let provider = HttpProvider::with_options(HttpProviderOptions {
+        manifest_url: format!("{}/feed/manifest.json", server.base),
+        proxy: ProxyConfig {
+            mode: ProxyMode::Direct,
+            ..ProxyConfig::default()
+        },
+        tls: TlsPolicy {
+            require_https: true,
+            allow_insecure_localhost: true,
+        },
+        ..HttpProviderOptions::default()
+    })
+    .unwrap();
     manager_with(provider, feed)
 }
 
@@ -305,16 +338,19 @@ fn write_base(base: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
 fn route_feed(feed: Arc<Feed>) -> Handler {
     Arc::new(move |_index, path, _range| match path {
         "/feed/manifest.json" => Response {
+            headers: Vec::new(),
             status: 200,
             declared_len: None,
             body: feed.manifest.clone(),
         },
         "/feed/payload.bin" | "/feed/mirror.bin" => Response {
+            headers: Vec::new(),
             status: 200,
             declared_len: None,
             body: feed.payload.clone(),
         },
         _ => Response {
+            headers: Vec::new(),
             status: 404,
             declared_len: None,
             body: b"not found".to_vec(),
@@ -468,6 +504,258 @@ fn skip_invalidates_previous_manifest_binding() {
 }
 
 #[test]
+fn http_extra_headers_and_manifest_failover_use_successful_base() {
+    let payload = b"headers and cdn".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let route = route_feed(Arc::clone(&feed));
+    // Remap the standard feed paths onto /cdn.
+    let handler: Handler = Arc::new(move |index, path, range| {
+        let mapped = path.replace("/cdn/", "/feed/");
+        if path == "/primary/manifest.json" && index == 0 {
+            return Response {
+                status: 500,
+                declared_len: Some(0),
+                body: Vec::new(),
+                headers: Vec::new(),
+            };
+        }
+        if mapped != path {
+            route(index, &mapped, range)
+        } else {
+            Response {
+                status: 404,
+                declared_len: Some(0),
+                body: Vec::new(),
+                headers: Vec::new(),
+            }
+        }
+    });
+    let server = TestServer::start_with_log(handler, Some(Arc::clone(&requests)));
+    let mut options = relayup_core::provider::http::HttpProviderOptions {
+        manifest_url: format!("{}/primary/manifest.json", server.base),
+        manifest_urls: vec![format!("{}/cdn/manifest.json", server.base)],
+        max_attempts: 1,
+        retry_delay: Duration::from_millis(1),
+        extra_headers: vec![
+            relayup_core::provider::http::HttpHeader {
+                name: "Authorization".into(),
+                value: "Bearer secret".into(),
+            },
+            relayup_core::provider::http::HttpHeader {
+                name: "X-Client".into(),
+                value: "relayup-test".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    options.tls.allow_insecure_localhost = true;
+    let provider = HttpProvider::with_options(options).unwrap();
+    let bundle = provider.fetch_manifest().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let staged = provider
+        .stage_artifact(
+            &bundle.manifest.artifact,
+            staging.path(),
+            StageLimits::default(),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(staged).unwrap(), payload);
+    let logged = requests.lock().unwrap();
+    assert!(logged
+        .iter()
+        .any(|(line, _)| line.contains("/cdn/manifest.json")));
+    assert!(logged
+        .iter()
+        .any(|(line, _)| line.contains("/cdn/payload.bin")));
+    for (_, headers) in logged.iter() {
+        let value = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(value("Authorization"), "Bearer secret");
+        assert_eq!(value("X-Client"), "relayup-test");
+    }
+}
+
+#[test]
+fn explicit_proxy_and_no_proxy_route_without_environment_fallback() {
+    let feed = Arc::new(build_feed(b"proxy route", json!({})));
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_counter = Arc::clone(&target_hits);
+    let target_handler: Handler = Arc::new(move |_index, path, _range| {
+        target_counter.fetch_add(1, Ordering::SeqCst);
+        if path.ends_with("manifest.json") {
+            Response {
+                status: 200,
+                declared_len: None,
+                body: feed.manifest.clone(),
+                headers: vec![("Content-Type".into(), "application/json".into())],
+            }
+        } else {
+            Response {
+                status: 200,
+                declared_len: None,
+                body: feed.payload.clone(),
+                headers: Vec::new(),
+            }
+        }
+    });
+    // A proxy receives the absolute-form target in the request line. The test
+    // server's path parser keeps it intact after splitting at '/'.
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_log: RequestLog = Arc::new(Mutex::new(Vec::new()));
+    let proxy_counter = Arc::clone(&proxy_hits);
+    let log_for_handler = Arc::clone(&proxy_log);
+    let proxy_handler: Handler = Arc::new(move |_index, path, _range| {
+        proxy_counter.fetch_add(1, Ordering::SeqCst);
+        let logged = log_for_handler.lock().unwrap();
+        let request_target = logged
+            .last()
+            .map(|(line, _)| line.clone())
+            .unwrap_or_default();
+        drop(logged);
+        assert!(request_target.contains("http://"), "{request_target}");
+        assert!(path.contains("127.0.0.1"), "{path}");
+        Response {
+            status: 502,
+            declared_len: Some(0),
+            body: Vec::new(),
+            headers: Vec::new(),
+        }
+    });
+    let target = TestServer::start(target_handler);
+    let proxy = TestServer::start_with_log(proxy_handler, Some(proxy_log));
+    let mut options = relayup_core::provider::http::HttpProviderOptions {
+        manifest_url: format!("{}/feed/manifest.json", target.base),
+        max_attempts: 1,
+        retry_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    options.tls.allow_insecure_localhost = true;
+    options.proxy.mode = relayup_core::provider::http::ProxyMode::Explicit;
+    options.proxy.http_proxy = proxy.base.clone();
+    options.proxy.https_proxy = proxy.base.clone();
+    let provider = HttpProvider::with_options(options.clone()).unwrap();
+    assert_eq!(
+        provider.fetch_manifest().unwrap_err().code,
+        ErrorCode::HttpStatus
+    );
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+    // Explicit no_proxy is authoritative even when NO_PROXY is absent.
+    options.proxy.no_proxy = "127.0.0.1".into();
+    let provider = HttpProvider::with_options(options.clone()).unwrap();
+    let manifest = provider.fetch_manifest().unwrap();
+    assert_eq!(manifest.manifest.product, "demo");
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+    // Auto also uses configured per-scheme proxies, while Direct ignores them.
+    // An explicit non-matching bypass takes precedence over ambient NO_PROXY.
+    options.proxy.mode = relayup_core::provider::http::ProxyMode::Auto;
+    options.proxy.no_proxy = "definitely-not-the-target.invalid".into();
+    let provider = HttpProvider::with_options(options.clone()).unwrap();
+    assert!(provider.fetch_manifest().is_err());
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+    options.proxy.mode = relayup_core::provider::http::ProxyMode::Direct;
+    let provider = HttpProvider::with_options(options).unwrap();
+    assert_eq!(provider.fetch_manifest().unwrap().manifest.product, "demo");
+    assert_eq!(target_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn http_407_is_terminal_and_does_not_try_manifest_backup() {
+    let feed = Arc::new(build_feed(b"proxy auth", json!({})));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let handler: Handler = Arc::new(move |_index, _path, _range| Response {
+        status: 407,
+        declared_len: Some(0),
+        body: Vec::new(),
+        headers: Vec::new(),
+    });
+    let server = TestServer::start_with_log(handler, Some(Arc::clone(&requests)));
+    let mut options = relayup_core::provider::http::HttpProviderOptions {
+        manifest_url: format!("{}/primary/manifest.json", server.base),
+        manifest_urls: vec![format!("{}/backup/manifest.json", server.base)],
+        max_attempts: 4,
+        ..Default::default()
+    };
+    options.tls.allow_insecure_localhost = true;
+    let provider = HttpProvider::with_options(options).unwrap();
+    let error = provider.fetch_manifest().unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProxyAuthRequired);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    drop(feed);
+}
+
+#[test]
+fn http_416_discards_stale_partial_and_restarts() {
+    let payload = b"range restart payload".to_vec();
+    let feed = Arc::new(build_feed(&payload, json!({})));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let handler_hits = Arc::clone(&hits);
+    let route = route_feed(Arc::clone(&feed));
+    let handler: Handler = Arc::new(move |index, path, range| {
+        if path == "/feed/payload.bin" && range.is_some() {
+            handler_hits.fetch_add(1, Ordering::SeqCst);
+            return Response {
+                status: 416,
+                declared_len: Some(0),
+                body: Vec::new(),
+                headers: Vec::new(),
+            };
+        }
+        route(index, path, range)
+    });
+    let server = TestServer::start_with_log(handler, Some(Arc::clone(&requests)));
+    let (manager, work) = manager(&server, &feed);
+    let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
+    let cache = work.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let artifact = &checked.bundle.manifest.artifact;
+    let stem = format!("{}-payload.bin", &artifact.sha256[..16]);
+    let artifact_url = format!("{}/feed/payload.bin", server.base);
+    std::fs::write(cache.join(format!("{stem}.part")), b"stale").unwrap();
+    std::fs::write(
+        cache.join(format!("{stem}.meta.json")),
+        serde_json::to_vec(&json!({
+            "url": artifact_url,
+            "etag": "\"old\"",
+            "last_modified": "",
+            "sha256": artifact.sha256,
+            "total": artifact.size
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut options = relayup_core::provider::http::HttpProviderOptions {
+        manifest_url: format!("{}/feed/manifest.json", server.base),
+        cache_root: Some(cache.clone()),
+        max_attempts: 2,
+        retry_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    options.tls.allow_insecure_localhost = true;
+    let provider = HttpProvider::with_options(options).unwrap();
+    let staged = provider
+        .stage_artifact(
+            &checked.bundle.manifest.artifact,
+            work.path().join("stage").as_path(),
+            StageLimits::default(),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(staged).unwrap(), payload);
+    assert!(hits.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
 fn http_artifact_url_with_chinese_path() {
     let payload = b"chinese url payload".to_vec();
     let feed = Arc::new(build_feed_with(
@@ -478,16 +766,19 @@ fn http_artifact_url_with_chinese_path() {
     let route = Arc::clone(&feed);
     let server = TestServer::start(Arc::new(move |_index, path, _range| match path {
         "/feed/manifest.json" => Response {
+            headers: Vec::new(),
             status: 200,
             declared_len: None,
             body: route.manifest.clone(),
         },
         "/feed/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/%E8%BD%BD%E8%8D%B7.bin" => Response {
+            headers: Vec::new(),
             status: 200,
             declared_len: None,
             body: route.payload.clone(),
         },
         _ => Response {
+            headers: Vec::new(),
             status: 404,
             declared_len: None,
             body: b"not found".to_vec(),
@@ -533,6 +824,7 @@ fn http_download_resumes_with_range() {
             if hit == 0 && range.is_none() {
                 let half = handler_feed.payload.len() / 2;
                 return Response {
+                    headers: vec![("ETag".into(), "\"v1\"".into())],
                     status: 200,
                     declared_len: Some(handler_feed.payload.len()),
                     body: handler_feed.payload[..half].to_vec(),
@@ -540,6 +832,7 @@ fn http_download_resumes_with_range() {
             }
             let offset = range.unwrap_or(0) as usize;
             return Response {
+                headers: Vec::new(),
                 status: if range.is_some() { 206 } else { 200 },
                 declared_len: None,
                 body: handler_feed.payload[offset..].to_vec(),
@@ -547,7 +840,8 @@ fn http_download_resumes_with_range() {
         }
         feed_route(index, path, range)
     });
-    let server = TestServer::start(handler);
+    let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
+    let server = TestServer::start_with_log(handler, Some(Arc::clone(&requests)));
     let (manager, _work) = manager(&server, &feed);
 
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
@@ -557,6 +851,25 @@ fn http_download_resumes_with_range() {
         payload_hits.load(Ordering::SeqCst) >= 2,
         "expected a range retry"
     );
+    let logged = requests.lock().unwrap();
+    let payload_requests: Vec<_> = logged
+        .iter()
+        .filter(|(line, _)| line.contains("/feed/payload.bin"))
+        .collect();
+    assert!(payload_requests.len() >= 2);
+    let resume_headers = payload_requests[1].1.iter();
+    let range = resume_headers
+        .clone()
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"));
+    assert_eq!(
+        range.map(|(_, value)| value.as_str()),
+        Some("bytes=4096-"),
+        "payload requests: {payload_requests:#?}"
+    );
+    let if_range = resume_headers
+        .clone()
+        .find(|(name, _)| name.eq_ignore_ascii_case("if-range"));
+    assert_eq!(if_range.map(|(_, value)| value.as_str()), Some("\"v1\""));
 }
 
 #[test]
@@ -573,6 +886,7 @@ fn http_5xx_retries_then_fails_with_http_status() {
             counter.fetch_add(1, Ordering::SeqCst);
             times.lock().unwrap().push(Instant::now());
             return Response {
+                headers: Vec::new(),
                 status: 500,
                 declared_len: None,
                 body: b"boom".to_vec(),
@@ -585,7 +899,11 @@ fn http_5xx_retries_then_fails_with_http_status() {
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
 
     let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
-    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        4,
+        "stage error: {error:?}; stamps: {stamps:?}"
+    );
     assert_eq!(error.code, ErrorCode::HttpStatus);
     assert!(error.message.contains("HTTP 500"), "{}", error.message);
 
@@ -622,12 +940,14 @@ fn http_429_is_retried() {
             let hit = counter.fetch_add(1, Ordering::SeqCst);
             if hit == 0 {
                 return Response {
+                    headers: Vec::new(),
                     status: 429,
                     declared_len: None,
                     body: b"slow down".to_vec(),
                 };
             }
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: source.payload.clone(),
@@ -660,12 +980,14 @@ fn http_recovers_after_transient_5xx() {
             let hit = counter.fetch_add(1, Ordering::SeqCst);
             if hit < 2 {
                 return Response {
+                    headers: Vec::new(),
                     status: 503,
                     declared_len: None,
                     body: b"busy".to_vec(),
                 };
             }
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: source.payload.clone(),
@@ -704,12 +1026,14 @@ fn http_manifest_body_read_failure_is_retried() {
             if hit == 0 {
                 let half = full.len() / 2;
                 return Response {
+                    headers: Vec::new(),
                     status: 200,
                     declared_len: Some(full.len()),
                     body: full[..half].to_vec(),
                 };
             }
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: full,
@@ -857,6 +1181,7 @@ fn http_truncated_body_is_retried_but_never_staged() {
             counter.fetch_add(1, Ordering::SeqCst);
             let half = source.payload.len() / 2;
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: Some(source.payload.len()),
                 body: source.payload[..half].to_vec(),
@@ -869,7 +1194,7 @@ fn http_truncated_body_is_retried_but_never_staged() {
     let checked = manager.check("1.0.0", 1).unwrap().checked.unwrap();
 
     let error = manager.stage(&checked, StageLimits::default()).unwrap_err();
-    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(hits.load(Ordering::SeqCst), 4, "stage error: {error:?}");
     assert_eq!(error.code, ErrorCode::Network);
     assert!(
         !has_file_named(work.path(), "payload.bin"),
@@ -890,6 +1215,7 @@ fn http_short_body_is_rejected_as_a_hash_mismatch() {
             counter.fetch_add(1, Ordering::SeqCst);
             let half = source.payload.len() / 2;
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: Some(half),
                 body: source.payload[..half].to_vec(),
@@ -942,6 +1268,7 @@ fn security_error_still_fails_over_to_a_mirror() {
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/mirror/payload.bin" {
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: mirror_payload.clone(),
@@ -966,6 +1293,7 @@ fn http_stage_falls_back_to_a_mirror() {
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/payload.bin" {
             return Response {
+                headers: Vec::new(),
                 status: 500,
                 declared_len: None,
                 body: b"boom".to_vec(),
@@ -989,6 +1317,7 @@ fn http_stage_rejects_a_hash_mismatch() {
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/payload.bin" {
             Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: b"tampered payload".to_vec(),
@@ -1032,6 +1361,7 @@ fn http_delta_stages_from_a_base_file() {
         if path == "/feed/patch.bin" {
             counter.fetch_add(1, Ordering::SeqCst);
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: patch.clone(),
@@ -1100,6 +1430,7 @@ fn http_delta_404_falls_back_to_the_full_artifact() {
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/patch.bin" {
             return Response {
+                headers: Vec::new(),
                 status: 404,
                 declared_len: None,
                 body: b"missing".to_vec(),
@@ -1129,6 +1460,7 @@ fn http_delta_corrupt_patch_falls_back_to_the_full_artifact() {
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/patch.bin" {
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: corrupt.clone(),
@@ -1156,6 +1488,7 @@ fn http_delta_over_the_limit_falls_back_without_staging() {
     let handler: Handler = Arc::new(move |index, path, range| {
         if path == "/feed/patch.bin" {
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: patch.clone(),
@@ -1196,6 +1529,7 @@ fn http_delta_timeout_falls_back_to_the_full_artifact() {
         if path == "/feed/patch.bin" {
             std::thread::sleep(Duration::from_millis(400));
             return Response {
+                headers: Vec::new(),
                 status: 200,
                 declared_len: None,
                 body: patch.clone(),
@@ -1234,11 +1568,13 @@ fn http_delta_failure_uses_the_artifact_mirror() {
     let feed_route = route_feed(Arc::clone(&feed));
     let handler: Handler = Arc::new(move |index, path, range| match path {
         "/feed/patch.bin" => Response {
+            headers: Vec::new(),
             status: 404,
             declared_len: None,
             body: b"missing patch".to_vec(),
         },
         "/feed/payload.bin" => Response {
+            headers: Vec::new(),
             status: 500,
             declared_len: None,
             body: b"primary down".to_vec(),
@@ -1274,6 +1610,7 @@ fn http_manifest_over_the_size_limit_is_rejected_before_parsing() {
     let handler: Handler = Arc::new(move |index, path, range| match path {
         // 声明一个超限长度即可，无需真的传输 16 MiB。
         "/feed/manifest.json" => Response {
+            headers: Vec::new(),
             status: 200,
             declared_len: Some((limit as usize) + 1),
             body: Vec::new(),
@@ -1309,6 +1646,7 @@ fn http_manifest_with_deep_json_nesting_is_rejected() {
     let n = served.len();
     let handler: Handler = Arc::new(move |index, path, range| match path {
         "/feed/manifest.json" => Response {
+            headers: Vec::new(),
             status: 200,
             declared_len: Some(n),
             body: served.clone(),

@@ -4,20 +4,30 @@ use crate::fsutil::safe_relative_path;
 use crate::hash::sha256_file;
 use crate::manifest::{Artifact, InstallMode, Manifest};
 use crate::provider::{CancelToken, ManifestBundle, ProgressCallback, StageLimits, UpdateProvider};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const MAX_ATTEMPTS: u32 = 4;
-const RETRY_BASE_DELAY_MS: u64 = 500;
-const RETRY_MAX_DELAY_MS: u64 = 8_000;
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ResumeMeta {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    etag: String,
+    #[serde(default)]
+    last_modified: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    total: u64,
+}
 
-fn retry_delay(attempt: u32) -> Duration {
-    // C++: retry_delay * 2^min(attempt, 4)，其中 attempt 从 0 开始。
-    // 这里 attempt 是刚失败的 1 基次数，所以 shift = attempt - 1。
-    let shift = attempt.saturating_sub(1).min(4);
-    Duration::from_millis((RETRY_BASE_DELAY_MS << shift).min(RETRY_MAX_DELAY_MS))
+struct DownloadPaths {
+    part: PathBuf,
+    meta: PathBuf,
+    chunk: PathBuf,
 }
 
 /// HTTPS/HTTP feed. The manifest URL serves the v3 unified envelope.
@@ -28,9 +38,90 @@ fn retry_delay(attempt: u32) -> Duration {
 /// Binary deltas use the same RLDP2 patch format as the file provider and are
 /// applied streaming; unavailable or mismatching patches fall back to the full
 /// artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    Auto,
+    Explicit,
+    Direct,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    pub mode: ProxyMode,
+    pub http_proxy: String,
+    pub https_proxy: String,
+    pub no_proxy: String,
+    pub use_system_proxy: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::Auto,
+            http_proxy: String::new(),
+            https_proxy: String::new(),
+            no_proxy: String::new(),
+            use_system_proxy: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TlsPolicy {
+    pub require_https: bool,
+    pub allow_insecure_localhost: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpProviderOptions {
+    pub manifest_url: String,
+    pub manifest_urls: Vec<String>,
+    pub cache_root: Option<PathBuf>,
+    pub tls: TlsPolicy,
+    pub extra_headers: Vec<HttpHeader>,
+    pub max_attempts: u32,
+    pub retry_delay: Duration,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+    pub max_manifest_bytes: u64,
+    pub proxy: ProxyConfig,
+    pub spki_pins: Vec<String>,
+}
+
+impl Default for HttpProviderOptions {
+    fn default() -> Self {
+        Self {
+            manifest_url: String::new(),
+            manifest_urls: Vec::new(),
+            cache_root: None,
+            tls: TlsPolicy {
+                require_https: true,
+                allow_insecure_localhost: false,
+            },
+            extra_headers: Vec::new(),
+            max_attempts: 4,
+            retry_delay: Duration::from_millis(500),
+            connect_timeout: Duration::from_secs(15),
+            request_timeout: Duration::from_secs(120),
+            max_manifest_bytes: MAX_ENVELOPE_BYTES,
+            proxy: ProxyConfig::default(),
+            spki_pins: Vec::new(),
+        }
+    }
+}
+
 pub struct HttpProvider {
     manifest_url: String,
-    agent: ureq::Agent,
+    manifest_base_url: std::sync::RwLock<String>,
+    options: HttpProviderOptions,
+    direct_agent: ureq::Agent,
+    proxy_agents: std::sync::Mutex<std::collections::HashMap<String, ureq::Agent>>,
 }
 
 impl HttpProvider {
@@ -50,21 +141,173 @@ impl HttpProvider {
         read_timeout: Duration,
     ) -> Result<Self> {
         let manifest_url = manifest_url.into();
-        if !manifest_url.starts_with("http://") && !manifest_url.starts_with("https://") {
+        let mut options = HttpProviderOptions {
+            manifest_url: manifest_url.clone(),
+            connect_timeout,
+            request_timeout: read_timeout,
+            ..HttpProviderOptions::default()
+        };
+        // `new`/`with_timeouts` are the explicit local-development convenience
+        // entry point; structured production options must opt in separately.
+        options.tls.allow_insecure_localhost = is_localhost_http(&manifest_url);
+        Self::with_options(options)
+    }
+
+    pub fn with_options(options: HttpProviderOptions) -> Result<Self> {
+        if options.manifest_url.trim().is_empty() && options.manifest_urls.is_empty() {
             return Err(Error::new(
                 ErrorCode::InvalidManifest,
                 "provider",
-                format!("unsupported feed URL: {manifest_url}"),
+                "no manifest URL configured",
             ));
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(connect_timeout)
-            .timeout_read(read_timeout)
-            .build();
+        crate::http_security::normalize_spki_pins(&options.spki_pins)?;
+        let direct_agent = Self::build_agent(&options, None)?;
+        let manifest_url = options.manifest_url.clone();
         Ok(Self {
-            manifest_url,
-            agent,
+            manifest_url: manifest_url.clone(),
+            manifest_base_url: std::sync::RwLock::new(manifest_url),
+            options,
+            direct_agent,
+            proxy_agents: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn build_agent(options: &HttpProviderOptions, proxy: Option<&str>) -> Result<ureq::Agent> {
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(options.connect_timeout)
+            .timeout_read(options.request_timeout)
+            .timeout(options.request_timeout)
+            .redirects(5)
+            .try_proxy_from_env(false);
+        if let Some(proxy) = proxy.filter(|value| !value.trim().is_empty()) {
+            let proxy = ureq::Proxy::new(proxy).map_err(|error| {
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "proxy",
+                    format!("invalid proxy URL: {error}"),
+                )
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        if let Some(tls) = crate::http_security::tls_config_for_pins(&options.spki_pins)? {
+            builder = builder.tls_config(tls);
+        }
+        Ok(builder.build())
+    }
+
+    fn proxy_for_url(&self, url: &str) -> Result<Option<String>> {
+        let target = crate::http_security::parse_http_target(url)
+            .ok_or_else(|| Error::new(ErrorCode::Unsupported, "http", "cannot parse target URL"))?;
+        let config = &self.options.proxy;
+        if config.mode == ProxyMode::Direct {
+            return Ok(None);
+        }
+        let env_no_proxy = || {
+            std::env::var("no_proxy")
+                .or_else(|_| std::env::var("NO_PROXY"))
+                .unwrap_or_default()
+        };
+        let system = if config.mode == ProxyMode::Auto && config.use_system_proxy {
+            crate::system_proxy::current_user_ie_proxy()
+        } else {
+            None
+        };
+        let no_proxy = if !config.no_proxy.is_empty() || config.mode == ProxyMode::Explicit {
+            // Explicit mode is authoritative: unlike Auto it does not merge
+            // process environment or Windows bypass settings.
+            config.no_proxy.clone()
+        } else {
+            let environment = env_no_proxy();
+            if environment.is_empty() {
+                system
+                    .as_ref()
+                    .map(|settings| settings.bypass.clone())
+                    .unwrap_or_default()
+            } else {
+                environment
+            }
+        };
+        if crate::http_security::no_proxy_matches(&no_proxy, &target.host, target.port) {
+            return Ok(None);
+        }
+        let value = if config.mode == ProxyMode::Explicit {
+            if target.scheme == "https" {
+                &config.https_proxy
+            } else {
+                &config.http_proxy
+            }
+            .clone()
+        } else if target.scheme == "https" {
+            if !config.https_proxy.is_empty() {
+                config.https_proxy.clone()
+            } else {
+                let environment =
+                    env_first(&["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]);
+                if environment.is_empty() {
+                    system
+                        .as_ref()
+                        .map(|settings| crate::system_proxy::select_proxy(&settings.proxy, true))
+                        .filter(|proxy| !proxy.is_empty())
+                        .or_else(|| {
+                            system.as_ref().and_then(|settings| {
+                                crate::system_proxy::resolve_auto_proxy(url, settings)
+                                    .map(|proxy| crate::system_proxy::select_proxy(&proxy, true))
+                            })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    environment
+                }
+            }
+        } else if !config.http_proxy.is_empty() {
+            config.http_proxy.clone()
+        } else {
+            let environment = env_first(&["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]);
+            if environment.is_empty() {
+                system
+                    .as_ref()
+                    .map(|settings| crate::system_proxy::select_proxy(&settings.proxy, false))
+                    .filter(|proxy| !proxy.is_empty())
+                    .or_else(|| {
+                        system.as_ref().and_then(|settings| {
+                            crate::system_proxy::resolve_auto_proxy(url, settings)
+                                .map(|proxy| crate::system_proxy::select_proxy(&proxy, false))
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                environment
+            }
+        };
+        if value.is_empty() {
+            // Auto uses explicit fields, environment variables and (on Windows)
+            // current-user IE/WinHTTP static or PAC/WPAD settings. On other
+            // platforms there is no equivalent per-user system proxy query.
+            Ok(None)
+        } else {
+            Ok(Some(value))
+        }
+    }
+
+    fn agent_for_url(&self, url: &str) -> Result<ureq::Agent> {
+        let Some(proxy) = self.proxy_for_url(url)? else {
+            return Ok(self.direct_agent.clone());
+        };
+        if let Some(agent) = self
+            .proxy_agents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&proxy)
+        {
+            return Ok(agent.clone());
+        }
+        let agent = Self::build_agent(&self.options, Some(&proxy))?;
+        self.proxy_agents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(proxy, agent.clone());
+        Ok(agent)
     }
 
     pub fn manifest_url(&self) -> &str {
@@ -77,45 +320,77 @@ impl HttpProvider {
         }
         safe_relative_path(relative)?;
         let base = self
-            .manifest_url
+            .manifest_base_url
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let base = base
             .rsplit_once('/')
             .map(|(base, _)| base)
-            .unwrap_or(self.manifest_url.as_str());
+            .unwrap_or(base.as_str());
         Ok(format!("{base}/{}", relative.trim_start_matches('/')))
     }
 
-    fn fetch_once(&self, url: &str, range: Option<u64>) -> Result<ureq::Response> {
-        let mut request = self.agent.get(url);
+    fn fetch_once(
+        &self,
+        url: &str,
+        range: Option<u64>,
+        if_range: Option<&str>,
+    ) -> Result<ureq::Response> {
+        validate_http_url(url, &self.options.tls, "http")?;
+        let agent = self.agent_for_url(url)?;
+        let mut request = agent.get(url);
+        for header in &self.options.extra_headers {
+            if !header.name.trim().is_empty() {
+                request = request.set(&header.name, &header.value);
+            }
+        }
         if let Some(offset) = range {
             request = request.set("Range", &format!("bytes={offset}-"));
         }
-        request.call().map_err(|error| http_error(url, error))
+        if let Some(value) = if_range.filter(|value| !value.is_empty()) {
+            request = request.set("If-Range", value);
+        }
+        match request.call() {
+            Ok(response) => Ok(response),
+            Err(ureq::Error::Status(416, response)) => Ok(response),
+            Err(error) => Err(http_error(url, error)),
+        }
     }
 
     /// 小响应体（manifest / 签名）走与 C++ 相同的重试预算：
     /// 请求失败与响应体读取失败共用 MAX_ATTEMPTS。
     fn fetch_body(&self, url: &str, max_bytes: u64, token: &CancelToken) -> Result<Vec<u8>> {
+        let max_attempts = self.options.max_attempts.max(1);
         let mut attempt = 0;
         loop {
             token.check("check")?;
             attempt += 1;
             let result = self
-                .fetch_once(url, None)
+                .fetch_once(url, None, None)
                 .and_then(|response| self.read_capped(response, max_bytes, token));
             match result {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) => {
-                    if error.code == ErrorCode::Cancelled {
+                    if error.code == ErrorCode::Cancelled || terminal_error(&error) {
                         return Err(error);
                     }
-                    if error.retryable && attempt < MAX_ATTEMPTS {
-                        sleep_cancellable(retry_delay(attempt), token)?;
+                    if error.retryable && attempt < max_attempts {
+                        sleep_cancellable(self.retry_delay(attempt), token)?;
                         continue;
                     }
                     return Err(error);
                 }
             }
         }
+    }
+
+    fn retry_delay(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(4);
+        self.options
+            .retry_delay
+            .saturating_mul(1u32 << shift)
+            .min(Duration::from_secs(8))
     }
 
     fn read_capped(
@@ -179,102 +454,352 @@ impl HttpProvider {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let part = part_path(destination);
-        let _ = fs::remove_file(&part);
+        let paths = self.download_paths(url, destination, expected_sha256);
+        let part = paths.part;
+        let meta_path = paths.meta;
+        let chunk = paths.chunk;
+        let mut meta = self.load_resume_meta(&meta_path, url, expected_sha256);
+        let mut offset = fs::metadata(&part).map(|value| value.len()).unwrap_or(0);
+        if offset > 0
+            && (meta.url.is_empty()
+                || (expected_size > 0 && offset > expected_size)
+                || (meta.total > 0 && offset > meta.total))
+        {
+            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&meta_path);
+            offset = 0;
+        }
+        if offset == 0 {
+            let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&meta_path);
+            offset = 0;
+            meta = ResumeMeta::default();
+        }
         let limit = if expected_size == 0 {
             max_bytes
         } else {
             expected_size.min(max_bytes)
         };
 
-        let mut attempt = 0;
+        let max_attempts = self.options.max_attempts.max(1);
+        let mut failures = 0u32;
         loop {
             token.check("download")?;
-            attempt += 1;
-            let offset = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-            progress(offset, expected_size);
-            let response = match self.fetch_once(url, (offset > 0).then_some(offset)) {
+            let previous = offset;
+            progress(offset, meta.total.max(expected_size));
+            let if_range = if !meta.etag.is_empty() {
+                Some(meta.etag.as_str())
+            } else if !meta.last_modified.is_empty() {
+                Some(meta.last_modified.as_str())
+            } else {
+                None
+            };
+            let response = match self.fetch_once(url, (offset > 0).then_some(offset), if_range) {
                 Ok(response) => response,
                 Err(error) => {
-                    if error.code == ErrorCode::Cancelled {
+                    if error.code == ErrorCode::Cancelled || terminal_error(&error) {
                         return Err(error);
                     }
-                    if error.retryable && attempt < MAX_ATTEMPTS {
-                        sleep_cancellable(retry_delay(attempt), token)?;
+                    if failures + 1 < max_attempts && error.retryable {
+                        failures += 1;
+                        sleep_cancellable(self.retry_delay(failures), token)?;
                         continue;
                     }
                     return Err(error);
                 }
             };
             let status = response.status();
-            let total = expected_size.max(
-                response
-                    .header("content-length")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(|length| {
-                        if status == 206 {
-                            offset + length
-                        } else {
-                            length
-                        }
-                    })
-                    .unwrap_or(0),
-            );
-            let append = status == 206 && offset > 0;
-            let mut options = fs::OpenOptions::new();
-            options.create(true);
-            if append {
-                options.append(true);
-            } else {
-                options.write(true).truncate(true);
+            if status == 407 {
+                return Err(proxy_auth_error(url));
             }
-            let mut file = options.open(&part)?;
-            let mut written = if append { offset } else { 0 };
+            if status == 416 {
+                discard_partial(&part, &meta_path, &chunk);
+                offset = 0;
+                meta = ResumeMeta::default();
+                if failures + 1 >= max_attempts {
+                    return Err(Error::new(
+                        ErrorCode::HttpStatus,
+                        "download",
+                        "server rejected the resume range with HTTP 416",
+                    ));
+                }
+                failures += 1;
+                sleep_cancellable(self.retry_delay(failures), token)?;
+                continue;
+            }
+            if status != 200 && status != 206 {
+                let error = http_error(url, ureq::Error::Status(status, response));
+                if error.code == ErrorCode::Cancelled || terminal_error(&error) {
+                    return Err(error);
+                }
+                if failures + 1 < max_attempts && error.retryable {
+                    failures += 1;
+                    sleep_cancellable(self.retry_delay(failures), token)?;
+                    continue;
+                }
+                return Err(error);
+            }
+            let declared_length = response
+                .header("content-length")
+                .and_then(|value| value.trim().parse::<u64>().ok());
+            let etag = response.header("etag").unwrap_or("").trim().to_string();
+            let last_modified = response
+                .header("last-modified")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let content_range = response.header("content-range").unwrap_or("").to_string();
+            let mut file = fs::File::create(&chunk)?;
+            let mut received = 0u64;
+            let total = if status == 206 {
+                parse_content_range(&content_range)
+                    .and_then(|range| range.total)
+                    .unwrap_or(meta.total)
+            } else {
+                declared_length.unwrap_or(0)
+            };
             let copy_result = copy_body(
                 &mut response.into_reader(),
                 &mut file,
-                &mut written,
-                limit,
+                &mut received,
+                if status == 206 {
+                    limit.saturating_sub(offset)
+                } else {
+                    limit
+                },
                 token,
-                &|done| progress(done, total),
+                &|done| {
+                    progress(
+                        if status == 206 { offset + done } else { done },
+                        total.max(expected_size),
+                    )
+                },
             );
             let _ = file.sync_all();
             drop(file);
             if let Err(error) = copy_result {
                 if error.code == ErrorCode::Cancelled {
+                    let _ = fs::remove_file(&chunk);
                     return Err(error);
                 }
-                if error.retryable && attempt < MAX_ATTEMPTS {
-                    sleep_cancellable(retry_delay(attempt), token)?;
+                // A truncated response still contains valid prefix bytes.
+                // Preserve them and the response validators so the next attempt
+                // can resume instead of silently restarting from zero.
+                if received > 0 && error.retryable {
+                    if status == 206 {
+                        let range = parse_content_range(&content_range);
+                        if range.as_ref().map(|value| value.start) == Some(offset) {
+                            append_file(&chunk, &part)?;
+                        } else {
+                            discard_partial(&part, &meta_path, &chunk);
+                            meta = ResumeMeta::default();
+                        }
+                    } else {
+                        let _ = fs::remove_file(&part);
+                        fs::rename(&chunk, &part)?;
+                        meta.total = declared_length.unwrap_or(0);
+                    }
+                    let _ = fs::remove_file(&chunk);
+                    offset = fs::metadata(&part).map(|value| value.len()).unwrap_or(0);
+                    meta.url = url.to_string();
+                    meta.sha256 = expected_sha256.unwrap_or("").to_string();
+                    if !etag.is_empty() {
+                        meta.etag = etag;
+                    }
+                    if !last_modified.is_empty() {
+                        meta.last_modified = last_modified;
+                    }
+                    if let Some(total) =
+                        parse_content_range(&content_range).and_then(|range| range.total)
+                    {
+                        meta.total = total;
+                    }
+                    write_resume_meta(&meta_path, &meta)?;
+                } else {
+                    let _ = fs::remove_file(&chunk);
+                }
+                if failures + 1 < max_attempts && error.retryable {
+                    failures += 1;
+                    sleep_cancellable(self.retry_delay(failures), token)?;
                     continue;
                 }
                 return Err(error);
             }
 
+            if status == 206 {
+                let range = parse_content_range(&content_range);
+                if range.as_ref().map(|value| value.start) != Some(offset) {
+                    discard_partial(&part, &meta_path, &chunk);
+                    offset = 0;
+                    meta = ResumeMeta::default();
+                    if failures + 1 >= max_attempts {
+                        return Err(Error::new(
+                            ErrorCode::HttpStatus,
+                            "download",
+                            format!(
+                                "Content-Range does not match requested offset {offset}: {content_range}"
+                            ),
+                        ));
+                    }
+                    failures += 1;
+                    if failures + 1 >= max_attempts {
+                        return Err(Error::new(
+                            ErrorCode::HttpStatus,
+                            "download",
+                            "server repeatedly returned an invalid Content-Range",
+                        ));
+                    }
+                    sleep_cancellable(self.retry_delay(failures), token)?;
+                    continue;
+                }
+                append_file(&chunk, &part)?;
+                if let Some(total) = range.and_then(|value| value.total) {
+                    meta.total = total;
+                }
+            } else {
+                let _ = fs::remove_file(&part);
+                fs::rename(&chunk, &part)?;
+                meta.total = declared_length.unwrap_or(0);
+                meta.etag.clear();
+                meta.last_modified.clear();
+            }
+            let _ = fs::remove_file(&chunk);
+            offset = fs::metadata(&part)?.len();
+            meta.url = url.to_string();
+            meta.sha256 = expected_sha256.unwrap_or("").to_string();
+            if !etag.is_empty() {
+                meta.etag = etag;
+            }
+            if !last_modified.is_empty() {
+                meta.last_modified = last_modified;
+            }
+            if meta.total == 0 && expected_size > 0 {
+                meta.total = expected_size;
+            }
+            write_resume_meta(&meta_path, &meta)?;
+            progress(offset, meta.total.max(expected_size));
+
+            if expected_size > 0 && offset > expected_size {
+                discard_partial(&part, &meta_path, &chunk);
+                return Err(Error::new(
+                    ErrorCode::HashMismatch,
+                    "download",
+                    "downloaded artifact exceeds the manifest size",
+                ));
+            }
+            if meta.total > 0 && offset > meta.total {
+                discard_partial(&part, &meta_path, &chunk);
+                return Err(Error::new(
+                    ErrorCode::HashMismatch,
+                    "download",
+                    "downloaded artifact exceeds the server size",
+                ));
+            }
+            let short_response = declared_length.is_some_and(|length| received < length);
+            if meta.total == 0 {
+                // No total length: completion is established by a clean EOF and
+                // the manifest size/hash checks below.
+            } else if offset < meta.total {
+                if received == 0 || short_response || offset == previous {
+                    if failures + 1 >= max_attempts {
+                        return Err(Error::new(
+                            ErrorCode::Network,
+                            "download",
+                            if short_response {
+                                "response was shorter than Content-Length"
+                            } else {
+                                "download made no progress"
+                            },
+                        )
+                        .retryable());
+                    }
+                    failures += 1;
+                    sleep_cancellable(self.retry_delay(failures), token)?;
+                    continue;
+                }
+                failures = 0;
+                continue;
+            }
+
             token.check("verify")?;
             let actual_size = fs::metadata(&part)?.len();
             if expected_size != 0 && actual_size != expected_size {
-                let _ = fs::remove_file(&part);
+                discard_partial(&part, &meta_path, &chunk);
                 return Err(Error::new(
                     ErrorCode::HashMismatch,
                     "http",
-                    format!("downloaded {actual_size} bytes, expected {expected_size}: {url}"),
+                    format!(
+                        "downloaded {actual_size} bytes, expected {expected_size}: {}",
+                        redact_url_for_log(url)
+                    ),
                 ));
             }
             if let Some(expected) = expected_sha256 {
                 token.check("verify")?;
                 let actual = sha256_file(&part)?;
                 if actual != expected {
-                    let _ = fs::remove_file(&part);
+                    discard_partial(&part, &meta_path, &chunk);
                     return Err(Error::new(
                         ErrorCode::HashMismatch,
                         "http",
-                        format!("downloaded hash {actual}, expected {expected}: {url}"),
+                        format!(
+                            "downloaded hash {actual}, expected {expected}: {}",
+                            redact_url_for_log(url)
+                        ),
                     ));
                 }
             }
+            let _ = fs::remove_file(&meta_path);
             fs::rename(&part, destination)?;
             return Ok(());
+        }
+    }
+
+    fn download_paths(&self, url: &str, destination: &Path, sha256: Option<&str>) -> DownloadPaths {
+        if let Some(root) = &self.options.cache_root {
+            let filename = url
+                .split(['/', '?'])
+                .nth_back(0)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("artifact.bin");
+            let stem = format!(
+                "{}-{}",
+                sha256
+                    .unwrap_or("unknown")
+                    .chars()
+                    .take(16)
+                    .collect::<String>(),
+                filename
+            );
+            return DownloadPaths {
+                part: root.join(format!("{stem}.part")),
+                meta: root.join(format!("{stem}.meta.json")),
+                chunk: root.join(format!("{stem}.chunk")),
+            };
+        }
+        let part = part_path(destination);
+        let mut meta = part.clone().into_os_string();
+        meta.push(".meta.json");
+        let mut chunk = part.clone().into_os_string();
+        chunk.push(".chunk");
+        DownloadPaths {
+            part,
+            meta: PathBuf::from(meta),
+            chunk: PathBuf::from(chunk),
+        }
+    }
+
+    fn load_resume_meta(&self, path: &Path, url: &str, sha256: Option<&str>) -> ResumeMeta {
+        let Ok(bytes) = fs::read(path) else {
+            return ResumeMeta::default();
+        };
+        let Ok(meta) = serde_json::from_slice::<ResumeMeta>(&bytes) else {
+            return ResumeMeta::default();
+        };
+        if meta.url != url || meta.sha256 != sha256.unwrap_or("") {
+            ResumeMeta::default()
+        } else {
+            meta
         }
     }
 
@@ -331,7 +856,7 @@ impl HttpProvider {
                     return Ok(destination);
                 }
                 Err(error) => {
-                    if error.code == ErrorCode::Cancelled {
+                    if error.code == ErrorCode::Cancelled || terminal_error(&error) {
                         return Err(error);
                     }
                     last_error = Some(error);
@@ -396,7 +921,7 @@ impl HttpProvider {
                     return Ok(destination);
                 }
                 Err(error) => {
-                    if error.code == ErrorCode::Cancelled {
+                    if error.code == ErrorCode::Cancelled || terminal_error(&error) {
                         return Err(error);
                     }
                     last_error = Some(error);
@@ -523,19 +1048,62 @@ impl UpdateProvider for HttpProvider {
     }
 
     fn fetch_manifest_with_context(&self, token: &CancelToken) -> Result<ManifestBundle> {
-        // The manifest URL serves the v3 unified envelope; the envelope text
-        // is capped by MAX_ENVELOPE_BYTES and the decoded payload by the
-        // manifest cap inside the parser.
-        let envelope_text = self.fetch_body(&self.manifest_url, MAX_ENVELOPE_BYTES, token)?;
-        let envelope = crate::envelope::parse_envelope(&envelope_text)?;
-        let manifest = Manifest::parse(&envelope.payload)?;
-        manifest.validate()?;
-        Ok(ManifestBundle {
-            raw: envelope.payload,
-            manifest,
-            signature: envelope.signature_b64,
-            key_id: envelope.key_id,
-        })
+        let mut candidates = Vec::new();
+        for url in
+            std::iter::once(&self.options.manifest_url).chain(self.options.manifest_urls.iter())
+        {
+            if !url.trim().is_empty() && !candidates.contains(url) {
+                candidates.push(url.clone());
+            }
+        }
+        if candidates.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidManifest,
+                "check",
+                "no manifest URL configured",
+            ));
+        }
+        let mut last_error = Error::new(
+            ErrorCode::InvalidManifest,
+            "check",
+            "no usable manifest URL",
+        );
+        for url in candidates {
+            token.check("check")?;
+            if let Err(error) = validate_http_url(&url, &self.options.tls, "check") {
+                last_error = error;
+                continue;
+            }
+            let result = self
+                .fetch_body(&url, self.options.max_manifest_bytes, token)
+                .and_then(|envelope_text| {
+                    let envelope = crate::envelope::parse_envelope(&envelope_text)?;
+                    let manifest = Manifest::parse(&envelope.payload)?;
+                    manifest.validate()?;
+                    Ok(ManifestBundle {
+                        raw: envelope.payload,
+                        manifest,
+                        signature: envelope.signature_b64,
+                        key_id: envelope.key_id,
+                    })
+                });
+            match result {
+                Ok(bundle) => {
+                    *self
+                        .manifest_base_url
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner()) = url;
+                    return Ok(bundle);
+                }
+                Err(error) => {
+                    if error.code == ErrorCode::Cancelled || terminal_error(&error) {
+                        return Err(error);
+                    }
+                    last_error = error;
+                }
+            }
+        }
+        Err(last_error)
     }
 
     fn stage_delta(
@@ -639,6 +1207,122 @@ fn part_path(destination: &Path) -> PathBuf {
     PathBuf::from(value)
 }
 
+fn append_file(chunk: &Path, part: &Path) -> Result<()> {
+    let mut input = fs::File::open(chunk)?;
+    let mut output = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(part)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    Ok(())
+}
+
+fn discard_partial(part: &Path, meta: &Path, chunk: &Path) {
+    let _ = fs::remove_file(chunk);
+    let _ = fs::remove_file(part);
+    let _ = fs::remove_file(meta);
+}
+
+fn write_resume_meta(path: &Path, meta: &ResumeMeta) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|error| Error::new(ErrorCode::Internal, "http", error.to_string()))?;
+    crate::fsutil::write_atomic(path, &bytes)
+}
+
+#[derive(Debug)]
+struct ContentRange {
+    start: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let text = value.trim();
+    let rest = text
+        .strip_prefix("bytes ")
+        .or_else(|| text.strip_prefix("Bytes "))?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total == "*" {
+        None
+    } else {
+        Some(total.parse::<u64>().ok()?)
+    };
+    Some(ContentRange { start, total })
+}
+
+fn env_first(names: &[&str]) -> String {
+    for name in names {
+        if let Ok(value) = std::env::var(name) {
+            if !value.trim().is_empty() {
+                return value;
+            }
+        }
+    }
+    String::new()
+}
+
+fn terminal_error(error: &Error) -> bool {
+    matches!(
+        error.code,
+        ErrorCode::PinMismatch | ErrorCode::ProxyAuthRequired
+    )
+}
+
+fn proxy_auth_error(url: &str) -> Error {
+    Error::new(
+        ErrorCode::ProxyAuthRequired,
+        "http",
+        format!(
+            "proxy authentication required (HTTP 407) for {}",
+            redact_url_for_log(url)
+        ),
+    )
+}
+
+fn is_localhost_http(url: &str) -> bool {
+    crate::http_security::parse_http_target(url).is_some_and(|target| {
+        target.scheme == "http" && matches!(target.host.as_str(), "localhost" | "127.0.0.1" | "::1")
+    })
+}
+
+fn validate_http_url(url: &str, policy: &TlsPolicy, stage: &str) -> Result<()> {
+    let target = crate::http_security::parse_http_target(url).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidManifest,
+            stage,
+            format!(
+                "only absolute http/https URLs are supported: {}",
+                redact_url_for_log(url)
+            ),
+        )
+    })?;
+    if target.scheme == "https" || !policy.require_https {
+        return Ok(());
+    }
+    if policy.allow_insecure_localhost
+        && matches!(target.host.as_str(), "localhost" | "127.0.0.1" | "::1")
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Network,
+        stage,
+        format!(
+            "HTTPS is required; only localhost may use HTTP: {}",
+            redact_url_for_log(url)
+        ),
+    ))
+}
+
 fn copy_body(
     reader: &mut dyn Read,
     file: &mut fs::File,
@@ -725,20 +1409,57 @@ fn certificate_error_detail(error: &ureq::Error) -> Option<String> {
     }
 }
 
+fn redact_url_for_log(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return "<invalid-url>".to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|index| authority_start + index)
+        .unwrap_or(url.len());
+    let authority = &url[authority_start..authority_end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let path = &url[authority_end..];
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    format!("{}://{host}{path}", &url[..scheme_end])
+}
+
+fn pin_mismatch_error(url: &str, detail: &str) -> Option<Error> {
+    detail
+        .contains(crate::http_security::PIN_ERROR_MARKER)
+        .then(|| {
+            Error::new(
+                ErrorCode::PinMismatch,
+                "http",
+                format!("SPKI pin mismatch for {}", redact_url_for_log(url)),
+            )
+        })
+}
+
 fn http_error(url: &str, error: ureq::Error) -> Error {
+    if let Some(error) = pin_mismatch_error(url, &error.to_string()) {
+        return error;
+    }
     if let Some(detail) = certificate_error_detail(&error) {
         return Error::new(
             ErrorCode::Security,
             "http",
-            format!("TLS certificate verification failed: {detail} ({url})"),
+            format!(
+                "TLS certificate verification failed: {detail} ({})",
+                redact_url_for_log(url)
+            ),
         );
     }
     match error {
         ureq::Error::Status(status, _) => {
+            if status == 407 {
+                return proxy_auth_error(url);
+            }
             let mut error = Error::new(
                 ErrorCode::HttpStatus,
                 "http",
-                format!("HTTP {status} for {url}"),
+                format!("HTTP {status} for {}", redact_url_for_log(url)),
             );
             error.retryable = is_retryable_status(status);
             error
@@ -746,7 +1467,7 @@ fn http_error(url: &str, error: ureq::Error) -> Error {
         ureq::Error::Transport(transport) => Error::new(
             ErrorCode::Network,
             "http",
-            format!("request to {url} failed: {transport}"),
+            format!("request to {} failed: {transport}", redact_url_for_log(url)),
         )
         .retryable(),
     }
@@ -757,7 +1478,11 @@ mod tests {
     use super::*;
 
     fn provider() -> HttpProvider {
-        HttpProvider::new("https://dl.example.com/feed/manifest.json").unwrap()
+        HttpProvider::with_options(HttpProviderOptions {
+            manifest_url: "https://dl.example.com/feed/manifest.json".into(),
+            ..Default::default()
+        })
+        .unwrap()
     }
 
     #[test]
@@ -771,6 +1496,36 @@ mod tests {
     }
 
     #[test]
+    fn url_logging_removes_userinfo_query_and_fragment_secrets() {
+        assert_eq!(
+            redact_url_for_log(
+                "https://user:secret@dl.example.com/feed/manifest.json?token=abc#fragment"
+            ),
+            "https://dl.example.com/feed/manifest.json"
+        );
+        assert_eq!(
+            redact_url_for_log("http://127.0.0.1:8080/payload.bin?signature=secret"),
+            "http://127.0.0.1:8080/payload.bin"
+        );
+    }
+
+    #[test]
+    fn pin_mismatch_maps_to_terminal_pin_error_before_tls_classification() {
+        let mapped = pin_mismatch_error(
+            "https://dl.example.com/manifest.json",
+            &format!(
+                "certificate failed: {}",
+                crate::http_security::PIN_ERROR_MARKER
+            ),
+        )
+        .unwrap();
+        assert_eq!(mapped.code, ErrorCode::PinMismatch);
+        assert!(!mapped.retryable);
+        assert!(terminal_error(&mapped));
+        assert!(pin_mismatch_error("https://dl.example.com", "unknown issuer").is_none());
+    }
+
+    #[test]
     fn retryable_status_matches_cpp_set() {
         for status in [408, 425, 429, 500, 502, 599] {
             assert!(is_retryable_status(status), "{status}");
@@ -778,6 +1533,20 @@ mod tests {
         for status in [400, 404, 416, 499, 600] {
             assert!(!is_retryable_status(status), "{status}");
         }
+    }
+
+    #[test]
+    fn structured_tls_options_fail_closed_for_localhost_http_by_default() {
+        let provider = HttpProvider::with_options(HttpProviderOptions {
+            manifest_url: "http://127.0.0.1:8080/feed/manifest.json".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = provider.fetch_manifest().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert!(error.message.contains("HTTPS is required"));
+        let convenience = HttpProvider::new("http://127.0.0.1:8080/feed/manifest.json").unwrap();
+        assert!(convenience.options.tls.allow_insecure_localhost);
     }
 
     #[test]

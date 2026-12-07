@@ -48,6 +48,16 @@ pub struct PolicyArgs {
     pub max_payload_bytes: u64,
     #[arg(long, default_value_t = 100_000)]
     pub max_payload_files: u64,
+    #[arg(long)]
+    pub require_platform_signature: bool,
+    #[arg(long)]
+    pub require_notarization: bool,
+    #[arg(long, value_name = "PATH")]
+    pub notarized_cdhashes: Option<PathBuf>,
+    #[arg(long)]
+    pub require_signing_identity: bool,
+    #[arg(long)]
+    pub allow_untrusted_platform_signature: bool,
 }
 
 impl PolicyArgs {
@@ -65,6 +75,11 @@ impl PolicyArgs {
             keep_backups: self.keep_backups,
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
+            require_platform_signature: self.require_platform_signature,
+            require_notarization: self.require_notarization,
+            notarized_cdhashes: self.notarized_cdhashes.clone().unwrap_or_default(),
+            require_signing_identity: self.require_signing_identity,
+            allow_untrusted_platform_signature: self.allow_untrusted_platform_signature,
             relaunch_in_active_session: false,
             #[cfg(windows)]
             relaunch_token: std::ptr::null_mut(),

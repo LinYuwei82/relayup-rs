@@ -673,7 +673,92 @@ impl Transaction {
         ))
     }
 
+    fn verify_platform(&mut self) -> Result<()> {
+        let enabled = self.policy.require_platform_signature
+            || self.policy.require_notarization
+            || self.policy.require_signing_identity;
+        let mode = if !enabled {
+            "disabled"
+        } else if self.policy.allow_untrusted_platform_signature {
+            "log_only"
+        } else {
+            "strict"
+        };
+        let options = crate::platform::PlatformSignatureOptions {
+            enabled,
+            require_notarization: self.policy.require_notarization,
+            notarized_cdhashes: self.policy.notarized_cdhashes.clone(),
+            require_identity_match: self.policy.require_signing_identity,
+            allow_untrusted: self.policy.allow_untrusted_platform_signature,
+            reference: if self.policy.require_signing_identity {
+                if self.journal.install_mode == InstallMode::File {
+                    self.old_path.clone()
+                } else {
+                    self.old_path.join(&self.policy.relaunch_exe)
+                }
+            } else {
+                PathBuf::new()
+            },
+        };
+        if options.require_identity_match && !options.reference.is_file() {
+            let error = Error::new(
+                ErrorCode::SignatureInvalid,
+                "platform-signature",
+                "previous version signature reference is missing",
+            );
+            self.journal.platform_signature_mode = mode.to_string();
+            self.journal.platform_signature_status = "invalid".to_string();
+            self.journal.platform_signature_reason = error.message.clone();
+            return Err(error);
+        }
+        let mut report = crate::platform::PlatformSignatureReport::default();
+        let verified = if enabled {
+            crate::platform::verify_with_options(
+                &self.policy.relaunch_path(),
+                &options,
+                &mut report,
+            )
+        } else {
+            Ok(())
+        };
+        self.journal.platform_signature_mode = mode.to_string();
+        self.journal.platform_signature_status = report.status.clone();
+        self.journal.platform_signature_code = report.reason_code.clone();
+        self.journal.platform_signature_reason = report.message.clone();
+        if enabled && report.status != "verified" {
+            transaction_note(
+                &self.policy,
+                &format!(
+                    "platform-signature mode={mode} status={} code={} reason={}",
+                    report.status, report.reason_code, report.message
+                ),
+            );
+        }
+        verified
+    }
+
     fn health(&mut self) -> Result<()> {
+        if let Err(error) = self.verify_platform() {
+            let cause = if error.code == ErrorCode::NotFound
+                && error.stage == "platform-signature"
+                && !self.policy.relaunch_path().is_file()
+            {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "platform-signature",
+                    format!(
+                        "new executable {} is missing",
+                        self.policy.relaunch_path().display()
+                    ),
+                )
+            } else {
+                error
+            };
+            return Err(self.swap_failure(cause));
+        }
+        self.journal.child_pid = 0;
+        self.journal.child_start_id.clear();
+        self.journal.health_passed = false;
         self.transition(JournalState::HealthWait)?;
         let relaunch = self.policy.relaunch_path();
         if !relaunch.exists() {

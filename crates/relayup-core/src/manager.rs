@@ -937,6 +937,22 @@ impl UpdateManager {
             args.push("--public-key".to_string());
             args.push(key.clone());
         }
+        if policy.require_platform_signature {
+            args.push("--require-platform-signature".to_string());
+        }
+        if policy.require_notarization {
+            args.push("--require-notarization".to_string());
+        }
+        if policy.require_signing_identity {
+            args.push("--require-signing-identity".to_string());
+        }
+        if policy.allow_untrusted_platform_signature {
+            args.push("--allow-untrusted-platform-signature".to_string());
+        }
+        if !policy.notarized_cdhashes.as_os_str().is_empty() {
+            args.push("--notarized-cdhashes".to_string());
+            args.push(policy.notarized_cdhashes.to_string_lossy().into_owned());
+        }
         for arg in &policy.relaunch_args {
             args.push("--relaunch-arg".to_string());
             args.push(arg.clone());
@@ -980,15 +996,20 @@ fn architecture_matches(manifest: &Manifest) -> bool {
     if manifest.architectures.is_empty() {
         return true;
     }
-    let current = std::env::consts::ARCH;
-    manifest.architectures.iter().any(|value| {
-        let normalized = match value.as_str() {
-            "arm64" => "aarch64",
-            "x64" | "amd64" => "x86_64",
-            other => other,
-        };
-        normalized == current
-    })
+    let current = normalize_architecture(std::env::consts::ARCH);
+    manifest
+        .architectures
+        .iter()
+        .any(|value| normalize_architecture(value) == current)
+}
+
+fn normalize_architecture(value: &str) -> String {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "amd64" | "x64" | "x86-64" | "x86_64" => "x86_64".to_string(),
+        "aarch64" | "arm64" | "arm64e" => "arm64".to_string(),
+        _ => value,
+    }
 }
 
 fn minimum_os_mismatch(minimum: Option<&str>, current: &str) -> Option<String> {
@@ -1019,6 +1040,21 @@ mod tests {
         assert!(minimum_os_mismatch(Some("10.0"), "10.0.22631").is_none());
         assert!(minimum_os_mismatch(Some("1.0"), "").is_some());
         assert!(minimum_os_mismatch(None, "10.0").is_none());
+    }
+
+    #[test]
+    fn architecture_aliases_match_cpp_normalization() {
+        for value in ["x86_64", "x64", "amd64", "x86-64", " X86_64 "] {
+            assert_eq!(normalize_architecture(value), "x86_64");
+        }
+        for value in ["arm64", "aarch64", "arm64e", " ARM64 "] {
+            assert_eq!(normalize_architecture(value), "arm64");
+        }
+        assert_eq!(normalize_architecture("i686"), "i686");
+        assert_ne!(
+            normalize_architecture("i686"),
+            normalize_architecture("x86_64")
+        );
     }
 
     struct ManagerFixture {

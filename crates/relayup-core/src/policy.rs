@@ -24,6 +24,13 @@ pub struct ApplyPolicy {
     pub keep_backups: u32,
     pub max_payload_bytes: u64,
     pub max_payload_files: u64,
+    pub require_platform_signature: bool,
+    pub require_notarization: bool,
+    /// Trusted local record of notarized macOS CDHashes; never taken from a
+    /// manifest or journal request.
+    pub notarized_cdhashes: PathBuf,
+    pub require_signing_identity: bool,
+    pub allow_untrusted_platform_signature: bool,
     /// Windows service mode: relaunch the GUI application in the active user
     /// session instead of the service's Session 0. Ignored on Unix.
     pub relaunch_in_active_session: bool,
@@ -450,6 +457,11 @@ mod tests {
             keep_backups: 1,
             max_payload_bytes: 1,
             max_payload_files: 1,
+            require_platform_signature: false,
+            require_notarization: false,
+            notarized_cdhashes: PathBuf::new(),
+            require_signing_identity: false,
+            allow_untrusted_platform_signature: false,
             relaunch_in_active_session: false,
             #[cfg(windows)]
             relaunch_token: std::ptr::null_mut(),

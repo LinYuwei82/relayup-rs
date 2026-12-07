@@ -104,6 +104,16 @@ pub struct HelperConfig {
     pub max_payload_bytes: u64,
     #[serde(default = "default_max_payload_files")]
     pub max_payload_files: u64,
+    #[serde(default)]
+    pub require_platform_signature: bool,
+    #[serde(default)]
+    pub require_notarization: bool,
+    #[serde(default)]
+    pub notarized_cdhashes: PathBuf,
+    #[serde(default)]
+    pub require_signing_identity: bool,
+    #[serde(default)]
+    pub allow_untrusted_platform_signature: bool,
     /// Windows only: relaunch the GUI application inside the active console
     /// user session. A helper hosted as a Windows service runs in Session 0,
     /// where a relaunched GUI would be invisible and the health handshake
@@ -284,6 +294,11 @@ impl HelperConfig {
             keep_backups: self.keep_backups,
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
+            require_platform_signature: self.require_platform_signature,
+            require_notarization: self.require_notarization,
+            notarized_cdhashes: self.notarized_cdhashes.clone(),
+            require_signing_identity: self.require_signing_identity,
+            allow_untrusted_platform_signature: self.allow_untrusted_platform_signature,
             relaunch_in_active_session: self.relaunch_in_active_session,
             #[cfg(windows)]
             relaunch_token: std::ptr::null_mut(),
@@ -1341,6 +1356,11 @@ mod windows_tests {
             keep_backups: 1,
             max_payload_bytes: 1024,
             max_payload_files: 10,
+            require_platform_signature: false,
+            require_notarization: false,
+            notarized_cdhashes: PathBuf::new(),
+            require_signing_identity: false,
+            allow_untrusted_platform_signature: false,
             relaunch_in_active_session: false,
         }
     }

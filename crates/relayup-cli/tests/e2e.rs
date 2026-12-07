@@ -1793,6 +1793,11 @@ fn unauthorized_preserved_request_fails_before_any_swap() {
         keep_backups: 1,
         max_payload_bytes: 8 * 1024 * 1024 * 1024,
         max_payload_files: 100_000,
+        require_platform_signature: false,
+        require_notarization: false,
+        notarized_cdhashes: PathBuf::new(),
+        require_signing_identity: false,
+        allow_untrusted_platform_signature: false,
         relaunch_in_active_session: false,
         #[cfg(windows)]
         relaunch_token: std::ptr::null_mut(),
