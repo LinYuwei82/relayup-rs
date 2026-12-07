@@ -17,9 +17,9 @@ enum HealthMode {
 #[derive(Parser)]
 #[command(name = "relayup-demo-app", about = "Health-reporting demo application")]
 struct Cli {
-    #[arg(long)]
+    #[arg(long, default_value = "0.0.0")]
     version: String,
-    #[arg(long)]
+    #[arg(long, default_value_t = 0)]
     build: u64,
     /// Build reported to the health endpoint; test-only override when marker
     /// values intentionally differ from the signed target build.
@@ -48,6 +48,21 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // Integration-test stand-in for a replacement updater. This exact pair of
+    // flags is only produced by self_update::handoff in tests; the real demo
+    // application never receives --ack/--no-self-update.
+    if raw_args.iter().any(|arg| arg == "--no-self-update")
+        && raw_args.iter().any(|arg| arg == "--ack")
+    {
+        if let Some(position) = raw_args.iter().position(|arg| arg == "--ack") {
+            if let Some(path) = raw_args.get(position + 1) {
+                fs::write(path, b"ready")?;
+                fs::write(format!("{path}.argv"), raw_args.join("\n"))?;
+            }
+        }
+        return Ok(());
+    }
     let cli = Cli::parse();
     println!(
         "relayup-demo-app version={} build={}",

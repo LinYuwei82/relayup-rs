@@ -67,11 +67,28 @@ struct DirectCli {
 }
 
 fn main() {
-    let direct = std::env::args_os()
-        .nth(1)
-        .is_some_and(|argument| argument == "--apply");
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let direct = raw_args.iter().any(|argument| argument == "--apply");
     if direct {
-        std::process::exit(run_direct(DirectCli::parse()));
+        let mut args = raw_args;
+        let has_work = args.iter().any(|argument| {
+            argument == "--work"
+                || argument == "--work-root"
+                || argument.to_string_lossy().starts_with("--work=")
+                || argument.to_string_lossy().starts_with("--work-root=")
+        });
+        if !has_work {
+            if let Some(journal) = option_value(&args, "--apply") {
+                let parent = Path::new(&journal)
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .as_os_str()
+                    .to_os_string();
+                args.push("--work".into());
+                args.push(parent);
+            }
+        }
+        std::process::exit(run_direct(DirectCli::parse_from(args)));
     }
     if let Err(error) = run() {
         let text = serde_json::to_string(&error).unwrap_or_else(|_| error.to_string());
@@ -98,6 +115,22 @@ fn run() -> Result<()> {
             }
         }
     }
+}
+
+fn option_value(args: &[std::ffi::OsString], option: &str) -> Option<std::ffi::OsString> {
+    let inline_prefix = format!("{option}=");
+    for (index, argument) in args.iter().enumerate() {
+        if argument == option {
+            if let Some(value) = args.get(index + 1) {
+                if value != option {
+                    return Some(value.clone());
+                }
+            }
+        } else if let Some(value) = argument.to_string_lossy().strip_prefix(&inline_prefix) {
+            return Some(value.to_owned().into());
+        }
+    }
+    None
 }
 
 fn marker_exists(path: &Option<PathBuf>) -> bool {
@@ -139,6 +172,13 @@ fn acquire_direct_lock(path: &Path, ack_mode: bool) -> Result<InstanceLock> {
 }
 
 fn run_direct(mut args: DirectCli) -> i32 {
+    if args.policy.work_root.as_os_str().is_empty() {
+        args.policy.work_root = args
+            .journal
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+    }
     if let Err(error) = relayup_core::journal::read(&args.journal) {
         eprintln!("read journal failed: {error}");
         return 5;
@@ -176,13 +216,6 @@ fn run_direct(mut args: DirectCli) -> i32 {
         return run_with_helper(&args, target);
     }
 
-    if args.policy.work_root.as_os_str().is_empty() {
-        args.policy.work_root = args
-            .journal
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-    }
     let policy = match args.policy.to_policy() {
         Ok(policy) => policy,
         Err(error) => {

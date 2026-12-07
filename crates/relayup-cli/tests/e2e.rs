@@ -2450,6 +2450,108 @@ fn direct_updater_writes_ack_waits_and_is_idempotent_on_committed_journal() {
 }
 
 #[test]
+fn direct_updater_infers_work_and_accepts_apply_after_policy_flags() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(output.status.success());
+
+    let output = Command::new(updater())
+        .args(["--product", "demo"])
+        .arg("--apply")
+        .arg(fixture.journal_path())
+        .arg("--lock")
+        .arg(fixture.work.join("inferred-work.lock"))
+        .arg("--no-self-update")
+        .args(["--install-root", fixture.install.to_str().unwrap()])
+        .args(["--relaunch-exe", "demo-app"])
+        .args(["--public-key", &fixture.spec])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.journal().state, JournalState::Committed);
+}
+
+#[test]
+fn self_update_handoff_spawns_detached_with_ack_abort_and_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    let journal = temp.path().join("handoff.json");
+    let install = temp.path().join("install");
+    let lock = work.join("apply.lock");
+    let trusted = vec![
+        "--product".to_string(),
+        "demo".to_string(),
+        "--relaunch-exe".to_string(),
+        "demo-app".to_string(),
+        "--keep-backups".to_string(),
+        "-1".to_string(),
+    ];
+    let handed_off = relayup_core::self_update::handoff(
+        &demo_app(),
+        &journal,
+        &work,
+        &install,
+        &lock,
+        4242,
+        Duration::from_secs(10),
+        &["release=AAAA".to_string()],
+        &trusted,
+    )
+    .unwrap();
+    assert!(handed_off);
+    let ack_files: Vec<_> = fs::read_dir(&work)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".ack"))
+        .collect();
+    assert_eq!(ack_files.len(), 1);
+    assert_eq!(
+        fs::read(ack_files[0].path()).unwrap(),
+        b"ready",
+        "fake updater received --ack and acknowledged"
+    );
+    let argv = fs::read(format!("{}.argv", ack_files[0].path().display())).unwrap();
+    let argv = String::from_utf8(argv).unwrap();
+    for expected in [
+        "--apply",
+        "--wait-pid\n4242",
+        "--no-self-update",
+        "--install-root",
+        "--public-key\nrelease=AAAA",
+        "--keep-backups\n-1",
+    ] {
+        assert!(argv.contains(expected), "missing {expected:?} in {argv}");
+    }
+
+    let handed_off = relayup_core::self_update::handoff(
+        &delta_tool(),
+        &journal,
+        &work,
+        &install,
+        &lock,
+        4242,
+        Duration::from_millis(250),
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(!handed_off);
+    let abort_count = fs::read_dir(&work)
+        .unwrap()
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".abort"))
+        .count();
+    assert_eq!(abort_count, 1);
+}
+
+#[test]
 fn direct_updater_helper_requires_absolute_payload_before_apply() {
     let fixture = Fixture::new();
     fixture.install_app("1.0.0");
