@@ -569,9 +569,6 @@ impl Transaction {
             ));
         }
         self.transition(JournalState::Applying)?;
-        if self.new_path.exists() {
-            self.stage_landed_acl(self.journal.install_mode == InstallMode::Tree)?;
-        }
 
         if install.exists() {
             if let Some(parent) = install.parent() {

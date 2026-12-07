@@ -558,16 +558,62 @@ fn environment_block(
         )
         .with_sys_error(load_error as i32));
     }
-    entries.retain(|entry| {
-        let key = entry.split_once('=').map(|(key, _)| key).unwrap_or(entry);
-        !extra
-            .iter()
-            .any(|(extra_key, _)| extra_key.eq_ignore_ascii_case(key))
-    });
-    for (key, value) in extra {
-        entries.push(format!("{key}={value}"));
-    }
+    merge_environment_entries(&mut entries, extra)?;
+    entries.sort_by(|left, right| left_environment_name(left, right));
     Ok(encode_environment(&entries))
+}
+
+#[cfg(windows)]
+fn merge_environment_entries(entries: &mut Vec<String>, extra: &[(String, String)]) -> Result<()> {
+    for (name, value) in extra {
+        if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "spawn",
+                "invalid process environment variable name or value",
+            ));
+        }
+        entries.retain(|entry| {
+            environment_name(entry).is_none_or(|entry_name| !entry_name.eq_ignore_ascii_case(name))
+        });
+        entries.push(format!("{name}={value}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn environment_name(entry: &str) -> Option<&str> {
+    if entry.is_empty() {
+        return None;
+    }
+    let separator = entry
+        .find('=')
+        .filter(|position| *position != 0 || entry.starts_with('='))?;
+    Some(&entry[..separator])
+}
+
+#[cfg(windows)]
+fn left_environment_name(left: &str, right: &str) -> std::cmp::Ordering {
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_LESS_THAN};
+    let left = wide(environment_name(left).unwrap_or(left));
+    let right = wide(environment_name(right).unwrap_or(right));
+    // CompareStringOrdinal(..., TRUE): case-insensitive ordinal ordering.
+    let ordering = unsafe {
+        CompareStringOrdinal(
+            left.as_ptr(),
+            (left.len() - 1) as i32,
+            right.as_ptr(),
+            (right.len() - 1) as i32,
+            1,
+        )
+    };
+    if ordering == CSTR_LESS_THAN {
+        std::cmp::Ordering::Less
+    } else if ordering == 2 {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
+    }
 }
 
 #[cfg(windows)]
@@ -862,6 +908,45 @@ mod tests {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_overrides_replace_case_insensitively_and_sort() {
+        let mut entries = vec![
+            "Path=C:\\old".into(),
+            "TEMP=C:\\temp".into(),
+            "=C:=C:\\work".into(),
+        ];
+        merge_environment_entries(
+            &mut entries,
+            &[
+                ("path".into(), "C:\\new".into()),
+                ("RELAYUP_HEALTH".into(), "ready".into()),
+            ],
+        )
+        .unwrap();
+        entries.sort_by(|left, right| left_environment_name(left, right));
+        let joined = entries.join("\n");
+        assert!(!joined.contains("C:\\old"));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.starts_with("Path=") || entry.starts_with("path="))
+                .count(),
+            1
+        );
+        assert_eq!(entries[0], "=C:=C:\\work");
+        assert!(entries.windows(2).all(|pair| {
+            left_environment_name(&pair[0], &pair[1]) != std::cmp::Ordering::Greater
+        }));
+    }
+
+    #[test]
+    fn invalid_environment_names_are_rejected() {
+        let mut entries = Vec::new();
+        assert!(merge_environment_entries(&mut entries, &[("=bad".into(), "x".into())]).is_err());
+        assert!(merge_environment_entries(&mut entries, &[("A=B".into(), "x".into())]).is_err());
+        assert!(merge_environment_entries(&mut entries, &[("A".into(), "x\0y".into())]).is_err());
+    }
 
     #[test]
     fn start_id_is_stable_for_a_live_process() {
