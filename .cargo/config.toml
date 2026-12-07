@@ -1,3 +1,3 @@
 [build]
 # Keep build output outside the workspace so the repository stays clean.
-target-dir = "../.relayup-rs-target"
+target-dir = "D:/cargo-target/relayup-rs"
