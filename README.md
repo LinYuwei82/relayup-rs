@@ -21,7 +21,8 @@
 
 - 清单同为 schema 1（`product` / `version` / `build` / `channel` / `rollout` / `artifact` / `signature_url`）。
 - journal 状态机一致：`prepared → materializing → ready → applying → applied → health_wait → health_passed → committed`；`applied` / `health_wait` 失败进入 `rollback_pending → rolled_back`，`health_passed` 之后直接提交（ack 丢失也不回滚），`committed` / `rolled_back` 为终态。
-- 健康握手沿用同一套 env + 本地 IPC + nonce/update_id/build/pid 身份校验；helper protocol 也对齐到 2。
+- journal schema 与 helper protocol 均对齐到 **4**；v4 的 `preserved_paths` / `preserved_carried` 用于跨目录替换保留用户数据，旧 schema 不做原地迁移。
+- 健康握手沿用同一套 env + 本地 IPC + nonce/update_id/build/pid 身份校验。
 - 清单极简 JSON 与 journal 字段可直接并排比较，便于两套实现互相验证。
 
 差异：relayup-rs 只覆盖核心更新链路；安装器 UI、稳定 bootstrapper 等产品化能力不在探索范围内，由 C++ 主线承担。
@@ -134,6 +135,20 @@ WORK2="$ROOT/work2"
 
 `install_mode: "tree"` 的 `artifact.sha256` 是**确定性目录树哈希**，不是某个文件的 `shasum`。协议定义见 [docs/tree-hash-protocol.md](docs/tree-hash-protocol.md)（`updater-tree-v1` 的唯一权威出处）。当前 CLI 没有单独暴露“计算树哈希”的命令，发布端应通过 `relayup_core::hash::sha256_tree` 生成清单（仓库的 CLI e2e 测试就是这么发布的）。该哈希与 C++ relayup 逐字节一致：`updater-tree-v1\n` 前缀、只记录文件/链接（目录不参与）、按原始相对路径 UTF-8 字节排序（含非 BMP），文件写 `rel\0<sha256hex>\n`，链接写 `rel\0link:target\n`；非法 UTF-8 文件名按原始字节参与。树中允许安全相对符号链接（目标非空、相对、无反斜杠且不逃逸树根），Windows 仍拒绝全部链接。上例故意使用 `install_mode: "file"`，保证命令可以直接照抄运行。
 
+### 保留用户数据（tree 模式）
+
+目录树更新默认整棵替换。需要保留配置、数据库等安装根内数据时，可重复传入相对路径：
+
+```bash
+"$CLI" update ... --preserve data/app.db --preserve config
+```
+
+- 只支持 `install_mode: "tree"`；路径必须是安装根内的规范相对路径，拒绝绝对路径、盘符、`.` / `..`、重复或尾部分隔符。POSIX 下字面 `\` 是合法文件名字符，Windows 下 `/` 与 `\` 都按分隔符处理。
+- CLI/恢复参数是本次申请集，helper 配置的 `preserved_paths` 是可信授权上限；journal 中的申请集不是授权来源，越权会在任何换入/删除前返回 `InvalidJournal`。
+- 旧根改名为 `old/` 后，保留项按 `old/<rel> → new/<rel>.relayup-preserved → new/<rel>` 两段搬运；`preserved_carried` 在第一段完成后落盘。包内同名文件或目录会让位，`old/` 原件保留到 `committed` 之后，因此健康失败回滚仍能恢复整棵旧树。
+- 未生成的保留项只记录 `preserved missing`，不阻塞更新；已 carried 但暂存与就位载体都丢失时会从 `old/` 重搬，三处都丢失则判红，不会把包内容伪装成保留成功。
+- `relayup recover` 恢复同一事务时必须重新传入相同的 `--preserve` 上限；`relayup-boot --recover-pending` 会扫描 `work_root` 与安装根父目录中的 handoff/事务镜像，按 `update_id + health_nonce` 区分不同运行；同一事务的 handoff/mirror 合并进度后逐个恢复，输出 `discovered` / `attempted` / `already_terminal` / `recovered` / `failed` 计数。损坏 journal 计入 `failed`，其他事务仍继续恢复；`committed` 也会补做保留源与备份清理。
+
 ### Windows 快速上手
 
 把上面的 `demo-app` 换成 `demo-app.exe`，并把构建目录改成 `..\.relayup-rs-target\debug\`：
@@ -163,7 +178,9 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 ```
 
 - 服务类型为 `SERVICE_WIN32_OWN_PROCESS` + `SERVICE_AUTO_START`，账号 LocalSystem；SCM failure actions 依次在 5s / 10s / 30s 后重启，并把非崩溃退出也视为失败；服务内部的 helper 线程异常退出后同样会 5s 后自重启。
-- 服务运行在 Session 0。服务模式强制 `relaunch_in_active_session = true`：健康握手阶段用 `WTSQueryUserToken` + `CreateProcessAsUserW` 把新程序启动到当前活动控制台用户会话，并把健康 named pipe 的 ACL 放宽到 Interactive Users（nonce 与 pid 仍校验）。没有活动控制台会话时更新会明确失败并回滚，不会把 GUI 静默启动到 Session 0。
+- 服务运行在 Session 0。服务模式强制 `relaunch_in_active_session = true`：健康握手阶段优先使用已授权 pipe 客户端的主令牌；独立服务路径通过 `WTSQueryUserToken` 获取活动控制台用户令牌。启动前观测并按需启用 `SeAssignPrimaryTokenPrivilege`、`SeIncreaseQuotaPrivilege` 与交互会话中的 `SeImpersonatePrivilege`，优先 `CreateProcessAsUserW`，不具备 assign-primary 时按会话条件回退 `CreateProcessWithTokenW`；启动后逐项恢复特权。子进程显式 SD 为 `SY/GA + 用户/GA + 当前进程/0x101001`，WithToken 副本补 `TOKEN_ADJUST_SESSIONID` 与 TokenDefaultDacl，并构造完整用户环境块。实际 API 与特权状态写入事务日志；没有可用桌面会话或必要特权时明确失败并回滚，不会把 GUI 静默启动到 Session 0。
+- Windows 树/文件实体在物化后及每次 swap 前，将安装根（不存在时取父目录）的 DACL 投影到暂存载体：保留 allow/deny，继承 ACE 转显式，目录保留 OI/CI、文件清零，按完整四元组去重且最多 64 条；写入后重读复核。成功记录 `transaction acl staged`，失败记录 `failed=1` 与原生原因并中止换入。该步骤不递归修改 payload 子项，也不放宽 work_root。
+- 真实回滚把旧树移回安装位后，会使用同一用户令牌/特权路径重启旧程序并清空健康握手变量；swap 失败与两次 rename 后、终态落盘前的恢复也走同一启动收敛。journal 先持久化 `rolled_back`（表示文件已恢复），再尝试启动旧版；实际 spawn 失败会记录并作为本次错误返回，但不把文件恢复重新退回 `rollback_pending`，终态 recovery 不重复启动。首次安装没有 old 树时保留新实体供检查，不启动旧版。
 - `stop` 通过唤醒 named pipe 让 helper 循环退出并等待在途事务结束；`uninstall` 先停服务再删除。生命周期日志默认写到 config 同目录的 `relayup-service.log`。
 
 
@@ -171,12 +188,12 @@ icacls C:\ProgramData\relayup\helper.json /setowner "BUILTIN\Administrators"
 
 | 平台 | 构建 / 测试 | 说明 |
 | --- | --- | --- |
-| macOS（arm64，Darwin 24.6） | ✅ 已验证 | `cargo test --workspace` 126 项全绿（75 core + 25 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量，2026-12-02 本机实跑 HEAD `ef5dce7`）；HTTP 重试/退避、TLS 证书错误映射、增量失败回退、真实进程终止恢复与同卷断言的单测已覆盖；Developer ID 签名、公证、staple 与 `spctl` 校验已在本机跑通 |
-| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ✅ 已验证（真机 + CI `windows-latest`） | 按当前平台条件统计 122 项（72 core + 24 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）；最近一次 12600K 真机全绿为 2026-12-01 HEAD `1ea6207` 的 108 项，新增 retry/TLS/helper/tree_delta 用例待复跑；`TerminateProcess` 真实终止与独占句柄文件占用（`CreateFileW` 不共享）恢复实测；`relayup-service` 安装/自启配置/强杀后 SCM 拉起/优雅停止/卸载均实测；named pipe helper、Authenticode 通过与拒绝、非提权 helper 拒绝、`Program Files` 下提权替换（ACL 正常、Defender 无拦截事件）均实测；HelperConfig 属主校验真机通过（正向 committed、当前用户接受、`BUILTIN\Users` 拒绝、测试开关警告生效） |
-| Linux（Debian 13，x86_64，`192.168.50.130`） | ✅ 已验证（真机 + CI `ubuntu-latest`） | 按当前平台条件统计 126 项（75 core + 25 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）；最近一次真机全绿为 2026-12-01 HEAD `1ea6207` 的 112 项；Unix socket helper + `SO_PEERCRED`；完整 commit 与健康失败回滚真跑；`SIGKILL` 真实终止恢复与同卷断言单测通过 |
+| macOS（arm64，Darwin 24.6） | ✅ 本批次已验证 | `cargo test --workspace -- --test-threads=1` **190 项全绿**（119 core + 30 HTTP + 31 e2e + 3 FFI + 2 service + 3 helper 向量 + 2 tree-hash 向量，2026-12-07 本机实跑未提交工作区）；`cargo clippy --workspace --all-targets -- -D warnings` 通过。覆盖保留搬运/崩溃恢复/多事务扫描、Windows 重启选择/特权审计/DACL 纯函数，以及 swap 失败、健康失败和两次 rename 后崩溃窗口的旧树恢复与旧版启动；旧版启动失败仍保持文件回滚终态，终态 recovery 不重复启动。Developer ID 签名、公证、staple 与 `spctl` 校验为此前发布链验证 |
+| Windows 11（i5-12600K，x86_64 MSVC，build 26300） | ⚠️ 历史版本已验证；本批次待复跑 | 此前已验证 `TerminateProcess`、独占句柄恢复、服务安装/自启/停止/卸载、named pipe helper、Authenticode、`Program Files` 提权替换和配置属主校验。本次 v4 保留清单、reparse point、恢复扫描、令牌传递、特权重启和 DACL 落地尚未在 Windows 真机/CI 复跑。2026-12-07 除三个平台模块的隔离 MSVC 检查外，还在 `/tmp` 用临时 `ring` 构建脚本跳过 C/汇编生成，对完整 workspace 与全部测试目标做了 `x86_64-pc-windows-msvc` Rust 类型检查，并对 `relayup-core` 全部目标通过 `-D warnings` clippy。正常完整交叉构建仍被 `ring` C 编译缺少 `assert.h`/Windows SDK 阻断；临时桩不验证 ring、链接或运行时，因此**不代表完整 Windows 构建或真机验收通过**。 |
+| Linux（Debian 13，x86_64） | ⚠️ 历史版本已验证；本批次待复跑 | 此前已验证 Unix socket helper + `SO_PEERCRED`、完整 commit/健康失败回滚、`SIGKILL` 恢复与同卷断言。本次 v4 保留清单与多事务恢复扫描尚未在 Linux 真机/CI 复跑；以最新 CI 汇总为准 |
 | 公网 HTTPS（`dl.xiaotu.online` → 阿里云 OSS） | ✅ 已验证 | DigiCert 证书链校验通过；Range 206 与断点续传哈希一致；404 不重试、连接超时按 4 次策略重试（2026-12-01 起对齐 C++）；check → 下载 → 替换 → 健康握手 → commit 与健康失败自动回滚均经公网完成 |
 
-**测试计数口径与时点：** 上表数字为 `cargo test --workspace` 各 test binary `test result:` 的通过数累加（含 0 项的 doc-tests）。当前代码按平台条件统计：macOS / Linux 126（75 core + 25 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量），Windows 122（72 core + 24 HTTP + 19 e2e + 3 FFI + 2 service + 2 向量）。macOS 于 2026-12-02 本机实跑 HEAD `ef5dce7` 全绿；Windows / Linux 最近一次真机全绿为 2026-12-01 HEAD `1ea6207` 的 108 / 112 项，新增 retry/TLS/helper/tree_delta 用例待复跑。Windows 与 macOS/Linux 的差异为 core 少 3（Windows 有 SID/named pipe/Authenticode 等平台用例，但 Unix 专属用例更多，净少 3）、HTTP 少 1（`http_file_payload_is_marked_executable` 仅 Unix），e2e 两侧均 19（Unix 专属 2 项、Windows 专属 2 项相互抵消）。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；测试增删后以当次 CI 汇总为准，并同步更新本表与 `docs/design.md`。
+**测试计数口径与时点：** 上表数字为对应测试命令各 test binary `test result:` 的通过数累加（含 0 项的 doc-tests）。macOS 于 2026-12-07 对本批次未提交工作区以单线程测试实跑为 **190**；并行 `cargo test --workspace` 曾有一次既有 HTTP 5xx 计数用例实际 3 次/预期 4 次，该用例单独连续 3 次通过，最终串行全量通过；Windows/Linux 的平台条件用例数会不同，不能直接沿用该总数或旧的 122/126。CI 的 `Summarize test counts` step 会把每个 test binary 的 `test result:` 行和 `Total: N passed, M failed across K test binaries` 写入该 job 的 GitHub Step Summary；测试增删后以当次 CI 汇总为准，并同步更新本表与 `docs/design.md`。
 
 **CI 内的 HTTPS 覆盖边界：** CI 的绝对 URL 端到端只使用 `http://127.0.0.1`，**不做封闭的 HTTPS 端到端**。`HttpProvider` 的 TLS 根证书由 `ureq`/webpki 在编译期固定为公共根；要让 CI 信任测试自签证书，必须在核心路径加入测试 CA 或测试专用开关，已明确不采纳，以保持生产路径干净。绝对 `https://` 的覆盖来自 resolver 单测和上表 `dl.xiaotu.online` 公网真机链路；**CI 全绿不代表 HTTPS 下载链路已被 CI 覆盖**。
 

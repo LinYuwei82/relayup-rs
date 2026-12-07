@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub const JOURNAL_SCHEMA: u32 = 3;
+pub const JOURNAL_SCHEMA: u32 = 4;
 /// Domain string of the update-id hash. Byte-compatible with the C++
 /// reference implementation (`"relayup-update-v2"` + a NUL separator).
 pub const UPDATE_ID_DOMAIN: &[u8] = b"relayup-update-v2";
@@ -69,6 +69,13 @@ pub struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_expanded_size: Option<u64>,
     pub install_mode: InstallMode,
+    /// Trusted-policy subset requested by this transaction, in canonical
+    /// sorted/deduplicated form. Empty and therefore omitted by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_paths: Vec<String>,
+    /// First-stage copy progress; always a subset of `preserved_paths`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_carried: Vec<String>,
     #[serde(rename = "payload_file")]
     pub payload_name: String,
     /// Raw (decoded) manifest payload bytes bound to the signature. Wire
@@ -133,6 +140,96 @@ where
     let text = String::deserialize(deserializer)?;
     crate::envelope::canonical_base64_decode(&text, crate::fsutil::MAX_MANIFEST_BYTES)
         .map_err(serde::de::Error::custom)
+}
+
+/// Canonical preserved-list form shared by policy, journals and helper config.
+/// Empty entries are discarded; `String` ordering is raw UTF-8 byte ordering.
+pub fn normalize_preserved<I, S>(paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut normalized: Vec<String> = paths
+        .into_iter()
+        .map(|path| path.as_ref().to_string())
+        .filter(|path| !path.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+/// Platform-neutral shape gate for preserved paths. Native `Path::is_absolute`
+/// alone disagrees between POSIX and Windows for `/x`, `C:x` and UNC paths, so
+/// those forms are rejected from their leading bytes first.
+pub fn is_safe_preserved_relative(relative: &str) -> bool {
+    if relative.is_empty() || relative.starts_with('/') || relative.starts_with('\\') {
+        return false;
+    }
+    let bytes = relative.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0].is_ascii_alphabetic()) {
+        return false;
+    }
+    // Split the original text rather than relying on `Path::components()`:
+    // Rust folds `./` and repeated separators before inspection. Empty
+    // segments reject repeated/trailing separators; dot segments reject
+    // non-canonical paths. On POSIX a backslash is an ordinary filename
+    // character; Windows treats both '/' and '\\' as separators.
+    for segment in relative.split(std::path::is_separator) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    let path = Path::new(relative);
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+pub(crate) fn validate_preserved_lists(journal: &Journal) -> Result<()> {
+    if journal.install_mode == InstallMode::File && !journal.preserved_paths.is_empty() {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            "file install mode does not support preserved_paths",
+        ));
+    }
+    if journal.preserved_paths != normalize_preserved(&journal.preserved_paths) {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            "preserved_paths must be sorted, deduplicated and canonical",
+        ));
+    }
+    if journal.preserved_carried != normalize_preserved(&journal.preserved_carried) {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            "preserved_carried must be sorted, deduplicated and canonical",
+        ));
+    }
+    for (index, relative) in journal.preserved_paths.iter().enumerate() {
+        if !is_safe_preserved_relative(relative) {
+            return Err(Error::new(
+                ErrorCode::InvalidJournal,
+                "journal",
+                format!("preserved_paths item {index} is not a safe relative path"),
+            ));
+        }
+    }
+    if !journal
+        .preserved_carried
+        .iter()
+        .all(|carried| journal.preserved_paths.binary_search(carried).is_ok())
+    {
+        return Err(Error::new(
+            ErrorCode::InvalidJournal,
+            "journal",
+            "preserved_carried must be a subset of preserved_paths",
+        ));
+    }
+    Ok(())
 }
 
 impl UpdaterFailure {
@@ -218,6 +315,8 @@ impl Journal {
             archive_size: 0,
             archive_expanded_size: None,
             install_mode,
+            preserved_paths: Vec::new(),
+            preserved_carried: Vec::new(),
             payload_name: "payload".to_string(),
             manifest_raw: manifest_raw.to_vec(),
             manifest_signature: manifest_signature.to_string(),
@@ -285,10 +384,12 @@ impl Journal {
                 "journal update_id does not match its manifest binding",
             ));
         }
+        validate_preserved_lists(self)?;
         Ok(())
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>> {
+        self.validate_identity()?;
         let value = serde_json::to_value(self)
             .map_err(|error| Error::new(ErrorCode::InvalidJournal, "journal", error.to_string()))?;
         Ok(crate::wire::dump(&value, 2).into_bytes())
@@ -343,13 +444,17 @@ pub fn parse(bytes: &[u8]) -> Result<Journal> {
             format!("only journal schema {JOURNAL_SCHEMA} is supported"),
         ));
     }
-    let journal: Journal = serde_json::from_value(value).map_err(|error| {
+    let mut journal: Journal = serde_json::from_value(value).map_err(|error| {
         Error::new(
             ErrorCode::InvalidJournal,
             "journal",
             format!("invalid journal JSON: {error}"),
         )
     })?;
+    // Online forms are permissive about order, duplicates and empty entries;
+    // every parsed journal is normalized before identity/subset validation.
+    journal.preserved_paths = normalize_preserved(&journal.preserved_paths);
+    journal.preserved_carried = normalize_preserved(&journal.preserved_carried);
     journal.validate_identity()?;
     Ok(journal)
 }
@@ -378,31 +483,45 @@ pub fn journal_path(work_root: &Path, update_id: &str) -> PathBuf {
 /// Returns pending (non-terminal) handoff journals, newest first. Unreadable
 /// journals are skipped so one corrupt file cannot block recovery of others.
 pub fn find_pending(work_root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(work_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    let mut roots = vec![work_root.to_path_buf()];
+    if let Some(parent) = work_root.parent() {
+        roots.push(parent.to_path_buf());
+    }
     let mut pending: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_journal = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.starts_with("journal-") && name.ends_with(".json"))
-            .unwrap_or(false);
-        if !is_journal {
-            continue;
-        }
-        match read(&path) {
-            Ok(journal) if !journal.state.is_terminal() => {
-                let modified = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                pending.push((modified, path));
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_handoff = name.starts_with("journal-") && name.ends_with(".json");
+            let is_mirror = name == "journal" && path.is_dir();
+            if !is_handoff && !is_mirror {
+                continue;
             }
-            _ => {}
+            let path = if is_mirror {
+                path.join("journal.json")
+            } else {
+                path
+            };
+            if !path.is_file() || !seen.insert(path.clone()) {
+                continue;
+            }
+            match read(&path) {
+                Ok(journal) if !journal.state.is_terminal() => {
+                    let modified = path
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    pending.push((modified, path));
+                }
+                _ => {}
+            }
         }
     }
     pending.sort_by_key(|entry| std::cmp::Reverse(entry.0));
@@ -454,7 +573,7 @@ mod tests {
     fn journal_wire_uses_canonical_manifest_payload_b64() {
         let value: serde_json::Value =
             serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
-        assert_eq!(value["schema"], serde_json::json!(3));
+        assert_eq!(value["schema"], serde_json::json!(4));
         assert_eq!(
             value["manifest_payload_b64"],
             serde_json::json!(crate::envelope::canonical_base64_encode(
@@ -478,13 +597,13 @@ mod tests {
 
     #[test]
     fn rejects_old_journal_schema() {
-        for schema in [1u32, 2, 4] {
+        for schema in [1u32, 2, 3, 5] {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
             value["schema"] = serde_json::json!(schema);
             let error = parse(&serde_json::to_vec(&value).unwrap()).unwrap_err();
             assert_eq!(error.code, ErrorCode::Unsupported, "schema {schema}");
-            assert!(error.message.contains("schema 3"), "{}", error.message);
+            assert!(error.message.contains("schema 4"), "{}", error.message);
         }
     }
 
@@ -558,6 +677,100 @@ mod tests {
         assert_eq!(parsed.from_version, "1.0.0");
         assert_eq!(parsed.from_build, 202612011500);
         assert_eq!(parsed.to_build, 202612011501);
+    }
+
+    #[test]
+    fn preserved_lists_normalize_and_enforce_subset_and_mode() {
+        let mut journal = sample();
+        journal.preserved_paths =
+            normalize_preserved([" data/b ", "data/a", "data/a", "", "data/b", "data/b"]);
+        // Whitespace is an ordinary filename character; empty entries alone
+        // are discarded by normalization.
+        assert_eq!(journal.preserved_paths, [" data/b ", "data/a", "data/b"]);
+        journal.preserved_paths = normalize_preserved(["settings", "data/a", "data/a"]);
+        assert_eq!(journal.preserved_paths, ["data/a", "settings"]);
+        journal.preserved_carried = vec!["data/a".into()];
+        journal.validate_identity().unwrap();
+        let bytes = journal.serialize().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            value["preserved_paths"],
+            serde_json::json!(["data/a", "settings"])
+        );
+        assert_eq!(value["preserved_carried"], serde_json::json!(["data/a"]));
+
+        let mut duplicate = journal.clone();
+        duplicate.preserved_paths.push("data/a".into());
+        assert_eq!(
+            duplicate.validate_identity().unwrap_err().code,
+            ErrorCode::InvalidJournal
+        );
+
+        let mut escaped = journal.clone();
+        escaped.preserved_carried = vec!["other".into()];
+        assert_eq!(
+            escaped.validate_identity().unwrap_err().code,
+            ErrorCode::InvalidJournal
+        );
+
+        let mut file_mode = journal;
+        file_mode.install_mode = InstallMode::File;
+        assert_eq!(
+            file_mode.validate_identity().unwrap_err().code,
+            ErrorCode::InvalidJournal
+        );
+    }
+
+    #[test]
+    fn preserved_relative_paths_reject_platform_escape_forms() {
+        for path in [
+            "",
+            "/absolute",
+            "\\rooted",
+            "C:/windows",
+            "C:relative",
+            "../escape",
+            "data/../../escape",
+            "./data",
+            "data/./file",
+            "data//file",
+            "data/",
+        ] {
+            assert!(!is_safe_preserved_relative(path), "accepted {path:?}");
+        }
+        for path in ["data/app.db", "settings/config.ini", "a/b/c"] {
+            assert!(is_safe_preserved_relative(path), "rejected {path:?}");
+        }
+        #[cfg(unix)]
+        {
+            assert!(is_safe_preserved_relative("data\\file"));
+            assert!(is_safe_preserved_relative("data\\"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(!is_safe_preserved_relative("data\\file"));
+            assert!(!is_safe_preserved_relative("data\\"));
+        }
+    }
+
+    #[test]
+    fn malformed_preserved_arrays_are_invalid_journals() {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&sample().serialize().unwrap()).unwrap();
+        value["preserved_paths"] = serde_json::json!("data");
+        assert_eq!(
+            parse(&serde_json::to_vec(&value).unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidJournal
+        );
+        value["preserved_paths"] = serde_json::json!(["data", 7]);
+        assert_eq!(
+            parse(&serde_json::to_vec(&value).unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidJournal
+        );
     }
 
     #[test]

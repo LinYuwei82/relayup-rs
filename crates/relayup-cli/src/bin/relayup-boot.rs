@@ -23,7 +23,8 @@ struct Cli {
     /// Handoff journal to resume if the app exits before a terminal state.
     #[arg(long)]
     journal: Option<PathBuf>,
-    /// Recover the newest pending handoff journal in work_root and exit.
+    /// Scan work_root and the install parent for pending transactions, recover
+    /// each one and exit.
     #[arg(long)]
     recover_pending: bool,
     #[command(flatten)]
@@ -43,14 +44,9 @@ fn run() -> Result<()> {
     let policy = cli.policy.to_policy()?;
 
     if cli.recover_pending {
-        let pending = journal::find_pending(&policy.work_root, 1)?;
-        if let Some(path) = pending.first() {
-            let _lock = InstanceLock::acquire(policy.work_root.join("updater.lock"))?;
-            let journal = relayup_core::transaction::recover(path, &policy)?;
-            println!("{}", serde_json::to_string_pretty(&journal)?);
-        } else {
-            println!("{}", serde_json::json!({ "pending": false }));
-        }
+        let _lock = InstanceLock::acquire(policy.work_root.join("updater.lock"))?;
+        let scan = relayup_core::transaction::recover_pending(&policy)?;
+        println!("{}", serde_json::to_string_pretty(&scan)?);
         return Ok(());
     }
 

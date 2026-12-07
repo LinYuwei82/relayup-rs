@@ -33,6 +33,7 @@ struct Fixture {
     work: PathBuf,
     feed: PathBuf,
     marker: PathBuf,
+    launches: PathBuf,
     spec: String,
 }
 
@@ -44,6 +45,7 @@ impl Fixture {
         let work = base.join("work");
         let feed = base.join("feed");
         let marker = base.join("started.txt");
+        let launches = base.join("launches.txt");
         fs::create_dir_all(&install).unwrap();
         fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(&feed).unwrap();
@@ -66,6 +68,7 @@ impl Fixture {
             work,
             feed,
             marker,
+            launches,
             spec,
         }
     }
@@ -356,6 +359,44 @@ impl Fixture {
         command.output().unwrap()
     }
 
+    fn update_with_preserve(
+        &self,
+        old_version: &str,
+        old_build: u64,
+        mode: &str,
+        preserve: &[&str],
+        wait: bool,
+    ) -> Output {
+        let mut command = self.update_command(&self.work, old_version, old_build);
+        push_relaunch_args(&mut command, mode, 0, &self.marker);
+        for relative in preserve {
+            command.args(["--preserve", relative]);
+        }
+        if wait {
+            command.args(["--wait", "--wait-timeout-ms", "60000"]);
+        }
+        command.output().unwrap()
+    }
+
+    fn recover_with_preserve(&self, journal_path: &Path, mode: &str, preserve: &[&str]) -> Output {
+        let mut command = Command::new(relayup());
+        command
+            .arg("recover")
+            .args(["--journal", journal_path.to_str().unwrap()])
+            .args(["--product", "demo"])
+            .args(["--work-root", self.work.to_str().unwrap()])
+            .args(["--public-key", &self.spec])
+            .args(["--install-root", self.install.to_str().unwrap()])
+            .args(["--relaunch-exe", "demo-app"])
+            .args(["--health-timeout-ms", "3000"])
+            .args(["--health-grace-ms", "5000"]);
+        for relative in preserve {
+            command.args(["--preserve", relative]);
+        }
+        push_relaunch_args(&mut command, mode, 0, &self.marker);
+        command.output().unwrap()
+    }
+
     fn recover(&self, journal_path: &Path, mode: &str) {
         let mut command = Command::new(relayup());
         command
@@ -424,12 +465,32 @@ impl Fixture {
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    fn launch_records(&self) -> Vec<Vec<String>> {
+        if !self.launches.exists() {
+            return Vec::new();
+        }
+        fs::read_to_string(&self.launches)
+            .unwrap()
+            .lines()
+            .map(|line| line.split('|').map(str::to_string).collect())
+            .collect()
+    }
+
+    fn wait_for_launch_count(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && self.launch_records().len() < expected {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(self.launch_records().len(), expected);
+    }
+
     /// Swap directory for one handoff. Its name carries the handoff nonce, so
     /// it is discovered by prefix instead of being reconstructed.
     fn transaction_dir(&self, update_id: &str) -> PathBuf {
         let prefix = format!(".relayup-rs-demo-{update_id}-");
-        fs::read_dir(&self.root)
-            .unwrap()
+        [&self.work, &self.root]
+            .into_iter()
+            .flat_map(|directory| fs::read_dir(directory).into_iter().flatten())
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .find(|path| {
                 path.file_name()
@@ -468,6 +529,9 @@ fn push_relaunch_args(command: &mut Command, mode: &str, sleep_ms: u64, marker: 
     ] {
         command.args(["--relaunch-arg", arg]);
     }
+    let launch_log = marker.with_file_name("launches.txt");
+    command.args(["--relaunch-arg", "--launch-log"]);
+    command.args(["--relaunch-arg", launch_log.to_str().unwrap()]);
 }
 
 fn copy_app(src: &Path, dst: &Path) {
@@ -499,6 +563,38 @@ fn wait_for_process_exit(pid: u32) {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("updater process {pid} did not exit");
+}
+
+fn wait_for_journal_terminal(fixture: &Fixture) -> Journal {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let journal = fixture.journal();
+        if matches!(
+            journal.state,
+            JournalState::Committed | JournalState::RolledBack
+        ) {
+            return journal;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "journal did not reach terminal state"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_updater_lock(work: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match relayup_core::lock::InstanceLock::acquire(work.join("updater.lock")) {
+            Ok(_) => return,
+            Err(error) if error.code == relayup_core::error::ErrorCode::AlreadyRunning => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("failed to probe updater lock: {error}"),
+        }
+    }
+    panic!("updater did not release its lock in time");
 }
 
 fn wait_for_file(path: &Path, timeout: Duration) {
@@ -591,6 +687,111 @@ fn health_failure_rolls_back_to_the_old_tree() {
         fs::read_to_string(&fixture.marker).unwrap().trim(),
         "9.9.9\n99"
     );
+    fixture.wait_for_launch_count(3);
+    let launches = fixture.launch_records();
+    assert!(!launches[0][3].is_empty());
+    assert_eq!(launches[1][3], fixture.journal().update_id);
+    assert_eq!(launches[1][4..6], ["1", "1"]);
+    assert_eq!(launches[1][6], "3.0.0");
+    assert_eq!(launches[2][6], "2.0.0");
+    assert_eq!(launches[2][3], "");
+    assert_eq!(launches[2][4..6], ["0", "0"]);
+
+    let journal_path = fixture.journal_path();
+    fixture.recover(&journal_path, "ready");
+    assert_eq!(fixture.launch_records().len(), 3);
+}
+
+#[test]
+fn swap_failure_restores_and_relaunches_the_old_tree() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let hold_marker = fixture.root.join("after-old-move.marker");
+    let handoff = fixture.update_with_hold("after_install_to_old", &hold_marker, 5_000);
+    let journal_path = PathBuf::from(handoff["journal"].as_str().unwrap());
+    wait_for_file(&hold_marker, Duration::from_secs(10));
+
+    let journal = journal::read(&journal_path).unwrap();
+    let tx = fixture.transaction_dir(&journal.update_id);
+    assert!(tx.join("old").exists());
+    fs::remove_dir_all(tx.join("new")).unwrap();
+
+    let journal = wait_for_journal_terminal(&fixture);
+    assert_eq!(journal.state, JournalState::RolledBack);
+    assert_eq!(fixture.installed_version(), "1.0.0");
+    fixture.wait_for_launch_count(1);
+    let launches = fixture.launch_records();
+    assert_eq!(launches[0][6], "1.0.0");
+    assert_eq!(launches[0][3], "");
+
+    fixture.recover(&journal_path, "ready");
+    assert_eq!(fixture.launch_records().len(), 1);
+}
+
+#[test]
+fn old_relaunch_failure_keeps_rolled_back_and_terminal_recovery_is_idempotent() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let hold_marker = fixture.root.join("after-old-move-for-missing-exe.marker");
+    let handoff = fixture.update_with_hold("after_install_to_old", &hold_marker, 5_000);
+    let journal_path = PathBuf::from(handoff["journal"].as_str().unwrap());
+    wait_for_file(&hold_marker, Duration::from_secs(10));
+
+    let journal = journal::read(&journal_path).unwrap();
+    let tx = fixture.transaction_dir(&journal.update_id);
+    fs::remove_dir_all(tx.join("new")).unwrap();
+    // Modify the backup while the updater is paused before either rollback
+    // rename. The restored old tree then deterministically lacks its launcher.
+    fs::remove_file(tx.join("old/demo-app")).unwrap();
+
+    let journal = wait_for_journal_terminal(&fixture);
+    assert_eq!(journal.state, JournalState::RolledBack);
+    assert!(fixture.install.join("version.txt").exists());
+    assert!(!fixture.launches.exists());
+
+    let before = fs::read_to_string(&journal_path).unwrap();
+    fixture.recover(&journal_path, "ready");
+    let after = fs::read_to_string(&journal_path).unwrap();
+    assert_eq!(before, after);
+    assert!(!fixture.launches.exists());
+}
+
+#[test]
+fn rollback_recovery_after_renames_relaunches_old_once() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(output.status.success());
+    fixture.wait_for_relaunched_child();
+    let journal_path = fixture.journal_path();
+    let mut journal = fixture.journal();
+    let tx = fixture.transaction_dir(&journal.update_id);
+
+    // Simulate death after install->rejected and old->install, but before the
+    // rolled_back journal value became durable.
+    fs::rename(&fixture.install, tx.join("rejected")).unwrap();
+    fs::create_dir_all(&fixture.install).unwrap();
+    copy_app(&demo_app(), &fixture.install.join("demo-app"));
+    fs::write(fixture.install.join("version.txt"), "1.0.0\n").unwrap();
+    journal.state = JournalState::RollbackPending;
+    journal.health_passed = false;
+    journal.child_pid = 0;
+    journal.child_start_id.clear();
+    journal::write(&journal, &journal_path).unwrap();
+    journal::write(&journal, &tx.join("journal/journal.json")).unwrap();
+
+    fixture.recover(&journal_path, "ready");
+    assert_eq!(fixture.journal().state, JournalState::RolledBack);
+    fixture.wait_for_launch_count(2);
+    let launches = fixture.launch_records();
+    assert_eq!(launches[1][6], "1.0.0");
+    assert_eq!(launches[1][3], "");
+
+    fixture.recover(&journal_path, "ready");
+    assert_eq!(fixture.launch_records().len(), 2);
 }
 
 /// First install has no `old` entity. A health failure must keep the new
@@ -621,6 +822,8 @@ fn first_install_health_failure_keeps_the_new_entity_and_terminates() {
         1,
         "install root should contain only the preserved entity"
     );
+    fixture.wait_for_launch_count(1);
+    assert_eq!(fixture.launch_records()[0][6], "");
 }
 
 #[test]
@@ -656,7 +859,7 @@ fn health_timeout_waits_then_rolls_back() {
 }
 
 #[test]
-fn crash_between_renames_recovers_to_the_old_tree() {
+fn crash_between_renames_recovers_forward_and_commits() {
     let fixture = Fixture::new();
     fixture.install_app("1.0.0");
     fixture.publish("2.0.0", 2);
@@ -678,9 +881,9 @@ fn crash_between_renames_recovers_to_the_old_tree() {
 
     fixture.recover(&journal_path, "ready");
     let recovered = fixture.journal();
-    assert_eq!(recovered.state, JournalState::RolledBack);
-    assert_eq!(fixture.installed_version(), "1.0.0");
-    assert!(tx.join("new").exists());
+    assert_eq!(recovered.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+    assert!(!tx.join("new").exists());
 }
 
 #[test]
@@ -743,8 +946,8 @@ fn real_process_termination_between_renames_recovers() {
 
     fixture.recover(&journal_path, "ready");
     let recovered = fixture.journal();
-    assert_eq!(recovered.state, JournalState::RolledBack);
-    assert_eq!(fixture.installed_version(), "1.0.0");
+    assert_eq!(recovered.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
     relayup_core::fsutil::remove_any(&tx).unwrap();
 }
 
@@ -1156,15 +1359,471 @@ fn boot_recovers_the_newest_pending_journal() {
             .unwrap() as u32,
     );
     assert!(!fixture.install.exists(), "install tree is mid-swap");
+    let mut foreign = journal::read(&journal_path).unwrap();
+    foreign.product = "another-product".into();
+    foreign.update_id = journal::derive_update_id(
+        &foreign.product,
+        &foreign.manifest_raw,
+        &foreign.manifest_signature,
+    );
+    journal::write(&foreign, &fixture.work.join("journal-foreign.json")).unwrap();
 
     let mut command = Command::new(boot_bin());
     command.arg("--recover-pending");
     policy_args(&mut command, &fixture);
     push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
-    run_ok(&mut command);
+    let output = run_ok(&mut command);
+    let scan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(scan["attempted"], 1);
+    assert_eq!(scan["recovered"], 1);
 
     let journal = journal::read(&journal_path).unwrap();
-    assert_eq!(journal.state, JournalState::RolledBack);
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+}
+
+#[test]
+fn pending_scan_keeps_same_update_id_transactions_distinct_and_counts_corruption() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
+    assert!(output.status.success());
+    let original = fixture.journal();
+    assert_eq!(original.state, JournalState::Committed);
+    wait_for_updater_lock(&fixture.work);
+
+    for nonce in ["scan-nonce-a", "scan-nonce-b"] {
+        let mut candidate = original.clone();
+        candidate.health_nonce = nonce.to_string();
+        candidate.state = JournalState::RolledBack;
+        let root = fixture
+            .work
+            .join(format!(".relayup-rs-demo-{}-{nonce}", candidate.update_id));
+        journal::write(&candidate, &root.join("journal/journal.json")).unwrap();
+    }
+
+    let scan = |expect_success: bool| {
+        let mut command = Command::new(boot_bin());
+        command.arg("--recover-pending");
+        policy_args(&mut command, &fixture);
+        push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+        let output = command.output().unwrap();
+        assert_eq!(output.status.success(), expect_success);
+        if expect_success {
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        } else {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("共 1 个 pending 事务恢复失败"));
+            Value::Null
+        }
+    };
+    let first = scan(true);
+    assert_eq!(first["discovered"], 3, "original plus two nonces");
+    assert_eq!(first["attempted"], 1, "committed cleanup is retried");
+    assert_eq!(first["recovered"], 1);
+    assert_eq!(first["already_terminal"], 2);
+
+    let broken = fixture
+        .work
+        .join(".relayup-rs-demo-corrupt/journal/journal.json");
+    fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    fs::write(&broken, b"{broken json").unwrap();
+    scan(false);
+}
+
+#[test]
+fn pending_scan_retries_preserved_source_cleanup_for_committed_journal() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::write(fixture.install.join("settings.json"), b"original").unwrap();
+    fixture.publish("2.0.0", 2);
+    let output = fixture.update_with_preserve("1.0.0", 1, "ready", &["settings.json"], true);
+    assert!(output.status.success());
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    wait_for_updater_lock(&fixture.work);
+    let tx = fixture.transaction_dir(&journal.update_id);
+    let old_source = tx.join("old/settings.json");
+    assert!(!old_source.exists());
+
+    // Simulate a process death after the committed bit was durable but before
+    // this best-effort source removal. keep_backups=1 leaves `old/` in place.
+    fs::write(&old_source, b"original").unwrap();
+    let mut command = Command::new(boot_bin());
+    command.arg("--recover-pending");
+    policy_args(&mut command, &fixture);
+    command.args(["--preserve", "settings.json"]);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    let output = run_ok(&mut command);
+    let scan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(scan["attempted"], 1);
+    assert_eq!(scan["recovered"], 1);
+    assert!(!old_source.exists());
+}
+
+#[test]
+fn preserved_file_and_directory_survive_commit_and_replace_package_items() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::create_dir_all(fixture.install.join("data/cache/deep")).unwrap();
+    fs::write(fixture.install.join("data/user.db"), b"original-db").unwrap();
+    fs::write(fixture.install.join("data/readonly.db"), b"readonly-db").unwrap();
+    fs::write(
+        fixture.install.join("data/cache/deep/cache.db"),
+        b"cache-db",
+    )
+    .unwrap();
+    fs::write(fixture.install.join("settings.json"), b"original-settings").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(fixture.install.join("data"))
+            .unwrap()
+            .permissions();
+        permissions.set_mode(0o555);
+        fs::set_permissions(fixture.install.join("data"), permissions).unwrap();
+        fs::set_permissions(
+            fixture.install.join("data/cache"),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        fs::set_permissions(
+            fixture.install.join("data/cache/deep"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+    }
+    fixture.publish("2.0.0", 2);
+    // Package-provided names must yield to preserved user data.
+    fs::create_dir_all(fixture.feed.join("payload/data")).unwrap();
+    fs::write(fixture.feed.join("payload/data/user.db"), b"package-db").unwrap();
+    fs::write(
+        fixture.feed.join("payload/settings.json"),
+        b"package-settings",
+    )
+    .unwrap();
+    let tree_hash = sha256_tree(&fixture.feed.join("payload")).unwrap();
+    let manifest_path = fixture.feed.join("manifest.payload.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["artifact"]["sha256"] = json!(tree_hash);
+    fixture.seal_manifest(&manifest);
+
+    let output = fixture.update_with_preserve(
+        "1.0.0",
+        1,
+        "ready",
+        &["data/user.db", "data", "settings.json"],
+        true,
+    );
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fixture.installed_version(),
+        "2.0.0",
+        "journal={:?} stderr={}",
+        fixture.journal(),
+        fs::read_to_string(
+            fixture
+                .work
+                .join(format!("updater-{}.log", fixture.journal().update_id))
+        )
+        .unwrap_or_default()
+    );
+    assert_eq!(
+        fs::read(fixture.install.join("data/user.db")).unwrap(),
+        b"original-db"
+    );
+    assert_eq!(
+        fs::read(fixture.install.join("data/readonly.db")).unwrap(),
+        b"readonly-db"
+    );
+    assert_eq!(
+        fs::read(fixture.install.join("settings.json")).unwrap(),
+        b"original-settings"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(fixture.install.join("data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::metadata(fixture.install.join("data/cache"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o500
+        );
+        assert_eq!(
+            fs::metadata(fixture.install.join("data/cache/deep"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+    }
+    let journal = fixture.journal();
+    assert_eq!(journal.state, JournalState::Committed);
+    assert_eq!(journal.preserved_carried.len(), 3);
+    wait_for_updater_lock(&fixture.work);
+    let tx = fixture.transaction_dir(&journal.update_id);
+    // A directory item is deleted at `old/data` as a whole; only the exact
+    // file-item source has its own post-commit removal assertion here.
+    assert!(!tx.join("old/settings.json").exists());
+    if journal
+        .preserved_paths
+        .contains(&"data/user.db".to_string())
+    {
+        assert!(!tx.join("old/data/user.db").exists());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for relative in ["data/cache/deep", "data/cache", "data"] {
+            let path = fixture.install.join(relative);
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
+}
+
+#[test]
+fn preserved_data_is_restored_with_old_tree_after_health_failure() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::create_dir_all(fixture.install.join("data")).unwrap();
+    fs::write(fixture.install.join("data/user.db"), b"original-db").unwrap();
+    fixture.publish("2.0.0", 2);
+
+    let output = fixture.update_with_preserve("1.0.0", 1, "failure", &["data/user.db"], true);
+    assert!(output.status.success());
+    assert_eq!(fixture.installed_version(), "1.0.0");
+    assert_eq!(
+        fs::read(fixture.install.join("data/user.db")).unwrap(),
+        b"original-db"
+    );
+    assert_eq!(fixture.journal().state, JournalState::RolledBack);
+}
+
+#[test]
+fn crash_after_first_preserve_copy_resumes_without_losing_data() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::create_dir_all(fixture.install.join("data")).unwrap();
+    fs::write(fixture.install.join("data/user.db"), b"original-db").unwrap();
+    fixture.publish("2.0.0", 2);
+
+    let mut command = fixture.update_command(&fixture.work, "1.0.0", 1);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    command
+        .args(["--preserve", "data/user.db"])
+        .env("RELAYUP_FAILPOINT", "preserve-copy");
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    let (update_id, journal_path) = journal_path_from_handoff(&output);
+    let pid = serde_json::from_slice::<Value>(&output.stdout).unwrap()["updater_pid"]
+        .as_u64()
+        .unwrap() as u32;
+    wait_for_process_exit(pid);
+
+    let interrupted = journal::read(&journal_path).unwrap();
+    assert_eq!(interrupted.state, JournalState::Applying);
+    assert_eq!(interrupted.preserved_carried, ["data/user.db"]);
+    let tx = fixture.transaction_dir(&update_id);
+    assert!(tx.join("new/data/user.db.relayup-preserved").exists());
+    assert!(!fixture.install.exists());
+
+    let recovered = fixture.recover_with_preserve(&journal_path, "ready", &["data/user.db"]);
+    assert!(
+        recovered.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(fixture.installed_version(), "2.0.0");
+    assert_eq!(
+        fs::read(fixture.install.join("data/user.db")).unwrap(),
+        b"original-db"
+    );
+    assert_eq!(
+        journal::read(&journal_path).unwrap().state,
+        JournalState::Committed
+    );
+}
+
+#[test]
+fn lost_carried_scratch_and_landing_are_recopied_from_old() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::create_dir_all(fixture.install.join("data")).unwrap();
+    fs::write(fixture.install.join("data/user.db"), b"original-db").unwrap();
+    fixture.publish("2.0.0", 2);
+
+    let mut command = fixture.update_command(&fixture.work, "1.0.0", 1);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    command
+        .args(["--preserve", "data/user.db"])
+        .env("RELAYUP_FAILPOINT", "preserve-copy");
+    let output = command.output().unwrap();
+    let (update_id, journal_path) = journal_path_from_handoff(&output);
+    wait_for_process_exit(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["updater_pid"]
+            .as_u64()
+            .unwrap() as u32,
+    );
+    let tx = fixture.transaction_dir(&update_id);
+    fs::remove_file(tx.join("new/data/user.db.relayup-preserved")).unwrap();
+
+    let recovered = fixture.recover_with_preserve(&journal_path, "ready", &["data/user.db"]);
+    assert!(
+        recovered.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert_eq!(
+        fs::read(fixture.install.join("data/user.db")).unwrap(),
+        b"original-db"
+    );
+    assert_eq!(
+        journal::read(&journal_path).unwrap().state,
+        JournalState::Committed
+    );
+}
+
+#[test]
+fn carried_loss_without_old_source_fails_closed() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::create_dir_all(fixture.install.join("data")).unwrap();
+    fs::write(fixture.install.join("data/user.db"), b"original-db").unwrap();
+    fixture.publish("2.0.0", 2);
+    let mut command = fixture.update_command(&fixture.work, "1.0.0", 1);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    command
+        .args(["--preserve", "data/user.db"])
+        .env("RELAYUP_FAILPOINT", "preserve-copy");
+    let output = command.output().unwrap();
+    let (update_id, journal_path) = journal_path_from_handoff(&output);
+    wait_for_process_exit(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["updater_pid"]
+            .as_u64()
+            .unwrap() as u32,
+    );
+    let tx = fixture.transaction_dir(&update_id);
+    fs::remove_file(tx.join("new/data/user.db.relayup-preserved")).unwrap();
+    fs::remove_file(tx.join("old/data/user.db")).unwrap();
+
+    let denied = fixture.recover_with_preserve(&journal_path, "ready", &["data/user.db"]);
+    assert!(!denied.status.success());
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(error["stage"], "preserve");
+    assert!(error["message"].as_str().unwrap().contains("all missing"));
+}
+
+#[test]
+fn unauthorized_preserved_request_fails_before_any_swap() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fs::write(fixture.install.join("data.txt"), b"mine").unwrap();
+    fixture.publish("2.0.0", 2);
+
+    // Stage and prepare a valid request with `data.txt` without spawning an
+    // updater, then recover it with an empty trusted ceiling.
+    let checked = {
+        let provider = relayup_core::provider::file::FileProvider::new(&fixture.feed).unwrap();
+        let keyring =
+            relayup_core::signature::Keyring::from_specs(std::slice::from_ref(&fixture.spec))
+                .unwrap();
+        let manager = relayup_core::UpdateManager::new(
+            "demo",
+            "stable",
+            &fixture.work,
+            Box::new(provider),
+            keyring,
+            None,
+        )
+        .unwrap();
+        manager.check("1.0.0", 1).unwrap().checked.unwrap()
+    };
+    let policy = relayup_core::policy::ApplyPolicy {
+        product: "demo".into(),
+        install_root: fixture.install.clone(),
+        work_root: fixture.work.clone(),
+        relaunch_exe: "demo-app".into(),
+        relaunch_args: vec![],
+        preserved_paths: vec!["data.txt".into()],
+        manifest_public_keys: vec![fixture.spec.clone()],
+        health_timeout: Duration::from_secs(3),
+        health_grace: Duration::from_secs(5),
+        keep_backups: 1,
+        max_payload_bytes: 8 * 1024 * 1024 * 1024,
+        max_payload_files: 100_000,
+        relaunch_in_active_session: false,
+        #[cfg(windows)]
+        relaunch_token: std::ptr::null_mut(),
+    };
+    let manager = {
+        let provider = relayup_core::provider::file::FileProvider::new(&fixture.feed).unwrap();
+        let keyring =
+            relayup_core::signature::Keyring::from_specs(std::slice::from_ref(&fixture.spec))
+                .unwrap();
+        relayup_core::UpdateManager::new(
+            "demo",
+            "stable",
+            &fixture.work,
+            Box::new(provider),
+            keyring,
+            None,
+        )
+        .unwrap()
+    };
+    let staged = manager
+        .stage(&checked, relayup_cli::common::stage_limits(&policy))
+        .unwrap();
+    let (_journal, journal_path) = manager.prepare_handoff(&staged, &policy).unwrap();
+    let before = journal::read(&journal_path).unwrap();
+    assert_eq!(before.state, JournalState::Prepared);
+
+    let denied = fixture.recover_with_preserve(&journal_path, "ready", &[]);
+    assert!(!denied.status.success());
+    let error: Value = serde_json::from_slice(&denied.stderr).unwrap();
+    assert_eq!(error["code"], "InvalidJournal");
+    assert_eq!(fixture.installed_version(), "1.0.0");
+    assert_eq!(fs::read(fixture.install.join("data.txt")).unwrap(), b"mine");
+    assert_eq!(journal::read(&journal_path).unwrap().state, before.state);
+}
+
+#[test]
+fn work_root_inside_install_root_is_rejected_before_staging() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+    let nested = fixture.install.join("work");
+    fs::create_dir_all(&nested).unwrap();
+
+    let mut command = fixture.update_command(&nested, "1.0.0", 1);
+    push_relaunch_args(&mut command, "ready", 0, &fixture.marker);
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "InvalidState");
+    assert!(error["message"].as_str().unwrap().contains("work_root"));
     assert_eq!(fixture.installed_version(), "1.0.0");
 }
 

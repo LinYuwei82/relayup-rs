@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const HELPER_PROTOCOL: u32 = 3;
+pub const HELPER_PROTOCOL: u32 = 4;
 pub const HELPER_CONFIG_SCHEMA: u32 = 1;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Frame cap mirroring the C++ helper's `kMaxMessage`.
@@ -81,8 +81,12 @@ pub struct HelperConfig {
     pub install_root: PathBuf,
     pub work_root: PathBuf,
     pub relaunch_exe: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_array_or_null")]
     pub relaunch_args: Vec<String>,
+    /// Trusted upper bound for client-requested preserved paths. This is
+    /// configuration, never a value taken from the journal.
+    #[serde(default, deserialize_with = "string_array_or_null")]
+    pub preserved_paths: Vec<String>,
     pub manifest_public_keys: Vec<String>,
     #[serde(default = "default_health_timeout_ms")]
     pub health_timeout_ms: u64,
@@ -100,6 +104,27 @@ pub struct HelperConfig {
     /// would fail; the service sets this to true.
     #[serde(default)]
     pub relaunch_in_active_session: bool,
+}
+
+fn string_array_or_null<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    let Some(values) = value else {
+        return Ok(Vec::new());
+    };
+    values
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value.as_str().map(str::to_owned).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "array item {index} must be a string; null is only valid for the whole array"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn default_schema() -> u32 {
@@ -180,13 +205,14 @@ impl HelperConfig {
         #[cfg(not(any(unix, windows)))]
         let _ = require_owner;
         let raw = read_limited(path, MAX_CONFIG_BYTES)?;
-        let config: Self = serde_json::from_slice(&raw).map_err(|error| {
+        let mut config: Self = serde_json::from_slice(&raw).map_err(|error| {
             Error::new(
                 ErrorCode::InvalidState,
                 "helper",
                 format!("invalid helper config: {error}"),
             )
         })?;
+        config.preserved_paths = journal::normalize_preserved(&config.preserved_paths);
         config.validate()?;
         Ok(config)
     }
@@ -245,6 +271,7 @@ impl HelperConfig {
             work_root: self.work_root.clone(),
             relaunch_exe: self.relaunch_exe.clone(),
             relaunch_args: self.relaunch_args.clone(),
+            preserved_paths: self.preserved_paths.clone(),
             manifest_public_keys: self.manifest_public_keys.clone(),
             health_timeout: Duration::from_millis(self.health_timeout_ms),
             health_grace: Duration::from_millis(self.health_grace_ms),
@@ -252,6 +279,8 @@ impl HelperConfig {
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
             relaunch_in_active_session: self.relaunch_in_active_session,
+            #[cfg(windows)]
+            relaunch_token: std::ptr::null_mut(),
         }
     }
 }
@@ -468,7 +497,12 @@ pub fn request(socket: &Path, request: &HelperRequest) -> Result<Journal> {
 /// independent: the Unix socket and the Windows named pipe share this path.
 /// The applied journal lives under the helper's own work root (like the C++
 /// helper's handoff file), never at a client-supplied path.
-fn execute(config: &HelperConfig, request: &HelperRequest) -> Result<Journal> {
+fn execute_with_token(
+    config: &HelperConfig,
+    request: &HelperRequest,
+    #[cfg(windows)] client_token: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))] _client_token: (),
+) -> Result<Journal> {
     let journal = &request.journal;
     if journal.product != config.product {
         return Err(Error::new(
@@ -477,11 +511,27 @@ fn execute(config: &HelperConfig, request: &HelperRequest) -> Result<Journal> {
             "helper request product does not match the protected config",
         ));
     }
-    copy_payload(config, journal, &request.payload_path)?;
     let policy = config.policy();
+    #[cfg(windows)]
+    let policy = ApplyPolicy {
+        relaunch_token: client_token,
+        ..policy
+    };
+    policy.authorize_preserved(&journal.preserved_paths)?;
+    policy.validate_staging_root(
+        &config
+            .work_root
+            .join(format!("stage-{}", journal.update_id)),
+    )?;
+    copy_payload(config, journal, &request.payload_path)?;
     let handoff = journal::journal_path(&config.work_root, &journal.update_id);
     journal::write(journal, &handoff)?;
     crate::transaction::apply_journal(&handoff, &policy)
+}
+
+#[cfg(not(windows))]
+fn execute(config: &HelperConfig, request: &HelperRequest) -> Result<Journal> {
+    execute_with_token(config, request, ())
 }
 
 fn copy_payload(config: &HelperConfig, journal: &Journal, source: &Path) -> Result<()> {
@@ -710,9 +760,10 @@ mod platform {
         GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, LookupAccountNameW, RevertToSelf, TokenElevation, TokenUser,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
-        TOKEN_USER,
+        DuplicateTokenEx, GetTokenInformation, LookupAccountNameW, RevertToSelf,
+        SecurityImpersonation, TokenElevation, TokenPrimary, TokenUser, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
@@ -818,10 +869,14 @@ mod platform {
                 unsafe { CloseHandle(pipe) };
                 break;
             }
-            let response = match authorize_client(pipe, &allowed_sid) {
-                Ok(()) => handle_pipe(pipe, config),
+            let mut client_token = std::ptr::null_mut();
+            let response = match authorize_client(pipe, &allowed_sid, &mut client_token) {
+                Ok(()) => handle_pipe(pipe, config, client_token),
                 Err(error) => Err(error),
             };
+            if !client_token.is_null() {
+                unsafe { CloseHandle(client_token) };
+            }
             let payload = match response {
                 Ok(applied) => {
                     helper_reply_json_with_journal(true, "None", "applied", Some(&applied))
@@ -844,11 +899,42 @@ mod platform {
     /// Impersonates the pipe client and requires its token SID to equal the
     /// account named in the protected config. Impersonation is always reverted,
     /// including on the error path.
-    fn authorize_client(pipe: HANDLE, expected_sid: &str) -> Result<()> {
+    fn authorize_client(pipe: HANDLE, expected_sid: &str, client_token: &mut HANDLE) -> Result<()> {
         if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
             return Err(last_error("ImpersonateNamedPipeClient"));
         }
-        let result = thread_user_sid();
+        let mut result = thread_user_sid();
+        if let Ok(sid) = &result {
+            if sid.eq_ignore_ascii_case(expected_sid) {
+                let mut thread_token: HANDLE = std::ptr::null_mut();
+                if unsafe {
+                    OpenThreadToken(
+                        GetCurrentThread(),
+                        TOKEN_QUERY | TOKEN_DUPLICATE,
+                        0,
+                        &mut thread_token,
+                    )
+                } != 0
+                {
+                    let duplicated = unsafe {
+                        DuplicateTokenEx(
+                            thread_token,
+                            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                            std::ptr::null(),
+                            SecurityImpersonation,
+                            TokenPrimary,
+                            client_token,
+                        )
+                    };
+                    unsafe { CloseHandle(thread_token) };
+                    if duplicated == 0 {
+                        result = Err(last_error("DuplicateTokenEx(client primary)"));
+                    }
+                } else {
+                    result = Err(last_error("OpenThreadToken(client)"));
+                }
+            }
+        }
         unsafe { RevertToSelf() };
         match result {
             Ok(sid) if sid.eq_ignore_ascii_case(expected_sid) => Ok(()),
@@ -865,10 +951,10 @@ mod platform {
         }
     }
 
-    fn handle_pipe(pipe: HANDLE, config: &HelperConfig) -> Result<Journal> {
+    fn handle_pipe(pipe: HANDLE, config: &HelperConfig, client_token: HANDLE) -> Result<Journal> {
         let text = read_frame_pipe(pipe, SERVER_READ_TIMEOUT)?;
         let request = parse_helper_request(&text)?;
-        execute(config, &request)
+        execute_with_token(config, &request, client_token)
     }
 
     pub fn request(pipe_path: &Path, request: &HelperRequest) -> Result<Journal> {
@@ -1242,6 +1328,7 @@ mod windows_tests {
             work_root: PathBuf::from(r"C:\relayup-test\work"),
             relaunch_exe: "app.exe".to_string(),
             relaunch_args: Vec::new(),
+            preserved_paths: Vec::new(),
             manifest_public_keys: Vec::new(),
             health_timeout_ms: 1_000,
             health_grace_ms: 100,
@@ -1445,6 +1532,41 @@ mod wire_tests {
         )
     }
 
+    fn config_json_for_array_validation() -> serde_json::Value {
+        serde_json::json!({
+            "schema": 1,
+            "socket_path": "/tmp/relayup-helper.sock",
+            "allowed_uid": 501,
+            "product": "demo",
+            "install_root": "/tmp/relayup-install",
+            "work_root": "/tmp/relayup-work",
+            "relaunch_exe": "demo-app",
+            "manifest_public_keys": ["test-key=AAAA"]
+        })
+    }
+
+    #[test]
+    fn helper_array_config_rejects_wrong_shapes_instead_of_skipping_items() {
+        for field in ["preserved_paths", "relaunch_args"] {
+            for bad in [serde_json::json!("data"), serde_json::json!(["ok", 7])] {
+                let mut raw = config_json_for_array_validation();
+                raw[field] = bad;
+                assert!(
+                    serde_json::from_value::<HelperConfig>(raw).is_err(),
+                    "{field} accepted a malformed array"
+                );
+            }
+            let mut raw = config_json_for_array_validation();
+            raw[field] = serde_json::Value::Null;
+            let config: HelperConfig = serde_json::from_value(raw).unwrap();
+            if field == "preserved_paths" {
+                assert!(config.preserved_paths.is_empty());
+            } else {
+                assert!(config.relaunch_args.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn request_with_foreign_protocol_version_is_unsupported() {
         let error = parse_helper_request(r#"{"relayup":999,"action":"apply"}"#).unwrap_err();
@@ -1478,11 +1600,11 @@ mod wire_tests {
         // C++ protocol_vectors.json expectation (canonical dump, indent 0).
         assert_eq!(
             helper_reply_json(true, "None", "applied"),
-            "{\n\"code\": \"None\",\n\"message\": \"applied\",\n\"ok\": true,\n\"relayup\": 3\n}\n"
+            "{\n\"code\": \"None\",\n\"message\": \"applied\",\n\"ok\": true,\n\"relayup\": 4\n}\n"
         );
         assert_eq!(
             helper_reply_json(false, "PermissionDenied", "拒绝"),
-            "{\n\"code\": \"PermissionDenied\",\n\"message\": \"拒绝\",\n\"ok\": false,\n\"relayup\": 3\n}\n"
+            "{\n\"code\": \"PermissionDenied\",\n\"message\": \"拒绝\",\n\"ok\": false,\n\"relayup\": 4\n}\n"
         );
     }
 

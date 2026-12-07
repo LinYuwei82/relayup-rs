@@ -114,6 +114,12 @@ impl ChildHandle {
 /// is Windows-only: a helper running as a service lives in Session 0, so the
 /// GUI must be started with the active console user's token to be visible and
 /// able to answer the health report.
+pub struct RelaunchSpawn {
+    pub child: Option<ChildHandle>,
+    pub api: String,
+    pub privilege_audit: String,
+}
+
 pub fn spawn_relaunch(
     exe: &Path,
     args: &[String],
@@ -121,9 +127,41 @@ pub fn spawn_relaunch(
     environment: &[(String, String)],
     active_session: bool,
 ) -> Result<ChildHandle> {
+    spawn_relaunch_with_audit(
+        exe,
+        args,
+        working_dir,
+        environment,
+        active_session,
+        #[cfg(windows)]
+        None,
+        #[cfg(not(windows))]
+        None,
+    )
+    .map(|spawned| {
+        spawned
+            .child
+            .expect("ordinary relaunch always returns a child")
+    })
+}
+
+pub fn spawn_relaunch_with_audit(
+    exe: &Path,
+    args: &[String],
+    working_dir: &Path,
+    environment: &[(String, String)],
+    active_session: bool,
+    #[cfg(windows)] user_token: Option<windows_sys::Win32::Foundation::HANDLE>,
+    #[cfg(not(windows))] _user_token: Option<()>,
+) -> Result<RelaunchSpawn> {
     #[cfg(windows)]
-    if active_session {
-        return windows_spawn_in_active_session(exe, args, working_dir, environment);
+    {
+        if let Some(token) = user_token {
+            return windows_spawn_with_user_token(exe, args, working_dir, environment, token);
+        }
+        if active_session {
+            return windows_spawn_in_active_session(exe, args, working_dir, environment);
+        }
     }
     let _ = active_session;
     let mut command = Command::new(exe);
@@ -142,8 +180,12 @@ pub fn spawn_relaunch(
             format!("failed to start {}: {error}", exe.display()),
         )
     })?;
-    Ok(ChildHandle {
-        inner: ChildInner::Std(child),
+    Ok(RelaunchSpawn {
+        child: Some(ChildHandle {
+            inner: ChildInner::Std(child),
+        }),
+        api: String::new(),
+        privilege_audit: String::new(),
     })
 }
 
@@ -190,19 +232,10 @@ fn windows_spawn_in_active_session(
     args: &[String],
     working_dir: &Path,
     environment: &[(String, String)],
-) -> Result<ChildHandle> {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
-    };
-    use windows_sys::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS,
-    };
+) -> Result<RelaunchSpawn> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::System::RemoteDesktop::{
         WTSGetActiveConsoleSessionId, WTSQueryUserToken,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
     let session = unsafe { WTSGetActiveConsoleSessionId() };
@@ -225,77 +258,253 @@ fn windows_spawn_in_active_session(
             ),
         ));
     }
-    let mut primary: HANDLE = std::ptr::null_mut();
-    let duplicated = unsafe {
-        DuplicateTokenEx(
-            user_token,
-            TOKEN_ALL_ACCESS,
-            std::ptr::null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary,
-        )
-    };
+    let result = windows_spawn_with_user_token(exe, args, working_dir, environment, user_token);
     unsafe { CloseHandle(user_token) };
-    if duplicated == 0 {
-        return Err(win32_error("DuplicateTokenEx"));
+    result
+}
+
+#[cfg(windows)]
+fn windows_spawn_with_user_token(
+    exe: &Path,
+    args: &[String],
+    working_dir: &Path,
+    environment: &[(String, String)],
+    user_token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<RelaunchSpawn> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, CreateProcessWithTokenW, CREATE_UNICODE_ENVIRONMENT,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    if user_token.is_null() || user_token == -1isize as HANDLE {
+        return Err(Error::new(
+            ErrorCode::InvalidState,
+            "spawn",
+            "authorized client token is invalid",
+        ));
+    }
+    let mut privileges = crate::windows_relaunch::EnabledPrivileges::acquire_for_relaunch()?;
+    let api = privileges.capability().api;
+    let audit = format!("relaunch privilege acquire: {}", privileges.audit_text());
+    let launch_context = format!("{}；{audit}", api.audit_name());
+    if api == crate::windows_relaunch::RelaunchApi::Unsupported {
+        let message = privileges.unavailable_message();
+        return Err(Error::new(ErrorCode::PermissionDenied, "spawn", message));
     }
 
-    let env_block = match environment_block(primary, environment) {
-        Ok(block) => block,
-        Err(error) => {
-            unsafe { CloseHandle(primary) };
-            return Err(error);
+    let child_sddl = child_process_sddl(user_token)?;
+    let sddl: Vec<u16> = child_sddl
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut child_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut child_sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(win32_error(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        ));
+    }
+    struct ChildSd(PSECURITY_DESCRIPTOR);
+    impl Drop for ChildSd {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as windows_sys::Win32::Foundation::HLOCAL) };
+            }
         }
-    };
+    }
+    struct DuplicateToken(HANDLE);
+    impl Drop for DuplicateToken {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    let child_sd = ChildSd(child_sd);
+    let mut launch_token = user_token;
+    let mut duplicate = DuplicateToken(std::ptr::null_mut());
+    if api == crate::windows_relaunch::RelaunchApi::WithToken {
+        duplicate.0 =
+            crate::windows_relaunch::duplicate_token_with_default_dacl(user_token, child_sd.0)
+                .map_err(|error| with_context(error, &launch_context))?;
+        launch_token = duplicate.0;
+    }
+
+    let env_block = environment_block(launch_token, environment, true)
+        .map_err(|error| with_context(error, &launch_context))?;
     let app = wide(&exe.to_string_lossy());
     let mut command_line: Vec<u16> = command_line(exe, args)
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let cwd = wide(&working_dir.to_string_lossy());
-    // A process created in another session must name that session's desktop;
-    // inheriting the service's Session 0 window station makes DLL init fail.
     let desktop = wide(r"winsta0\default");
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     startup.lpDesktop = desktop.as_ptr() as *mut u16;
+    let mut process_attributes: SECURITY_ATTRIBUTES = unsafe { std::mem::zeroed() };
+    process_attributes.nLength = std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32;
+    process_attributes.lpSecurityDescriptor = child_sd.0;
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    let created = unsafe {
-        CreateProcessAsUserW(
-            primary,
-            app.as_ptr(),
-            command_line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            CREATE_UNICODE_ENVIRONMENT,
-            env_block.as_ptr() as *const c_void,
-            cwd.as_ptr(),
-            &startup,
-            &mut info,
-        )
-    };
-    unsafe { CloseHandle(primary) };
-    if created == 0 {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_PRIVILEGE_NOT_HELD {
-            return Err(Error::new(
-                ErrorCode::PermissionDenied,
-                "process",
-                "CreateProcessAsUserW requires SE_ASSIGNPRIMARYTOKEN_NAME and \
-                 SE_INCREASE_QUOTA_NAME; run the helper as LocalSystem",
-            ));
+    let flags = CREATE_UNICODE_ENVIRONMENT;
+
+    let created = if api == crate::windows_relaunch::RelaunchApi::AsUser {
+        unsafe {
+            CreateProcessAsUserW(
+                launch_token,
+                app.as_ptr(),
+                command_line.as_mut_ptr(),
+                &process_attributes,
+                std::ptr::null(),
+                0,
+                flags,
+                env_block.as_ptr() as *const c_void,
+                cwd.as_ptr(),
+                &startup,
+                &mut info,
+            )
         }
-        return Err(win32_error("CreateProcessAsUserW"));
+    } else {
+        unsafe {
+            CreateProcessWithTokenW(
+                launch_token,
+                0,
+                app.as_ptr(),
+                command_line.as_mut_ptr(),
+                flags,
+                env_block.as_ptr() as *const c_void,
+                cwd.as_ptr(),
+                &startup,
+                &mut info,
+            )
+        }
+    };
+    let error = if created == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    let restored = privileges.restore();
+    if created != 0 && restored.is_err() {
+        unsafe {
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+        }
+        return Err(with_context(
+            Error::new(
+                ErrorCode::PermissionDenied,
+                "spawn",
+                "重启已完成但提权令牌的特权未能还原",
+            )
+            .with_sys_error(1300),
+            &launch_context,
+        ));
+    }
+    if let Err(error) = restored {
+        return Err(with_context(error, &launch_context));
+    }
+    if created == 0 {
+        return Err(with_context(
+            Error::new(
+                ErrorCode::Internal,
+                "spawn",
+                format!(
+                    "{} failed (GetLastError={error})",
+                    if api == crate::windows_relaunch::RelaunchApi::AsUser {
+                        "CreateProcessAsUserW"
+                    } else {
+                        "CreateProcessWithTokenW"
+                    }
+                ),
+            )
+            .with_sys_error(error as i32),
+            &launch_context,
+        ));
     }
     unsafe { CloseHandle(info.hThread) };
-    Ok(ChildHandle {
-        inner: ChildInner::Windows(WindowsChild {
-            process: info.hProcess,
-            pid: info.dwProcessId,
+    Ok(RelaunchSpawn {
+        child: Some(ChildHandle {
+            inner: ChildInner::Windows(WindowsChild {
+                process: info.hProcess,
+                pid: info.dwProcessId,
+            }),
         }),
+        api: api.audit_name().to_string(),
+        privilege_audit: audit,
     })
+}
+
+#[cfg(windows)]
+fn with_context(mut error: Error, context: &str) -> Error {
+    error.message.push_str(&format!("（{context}）"));
+    error
+}
+
+#[cfg(windows)]
+fn token_user_sid(token: windows_sys::Win32::Foundation::HANDLE) -> Result<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_USER};
+    let mut needed = 0u32;
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    let mut buffer = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(win32_error("GetTokenInformation(TokenUser)"));
+    }
+    let user = buffer.as_ptr() as *const TOKEN_USER;
+    let mut text = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW((*user).User.Sid, &mut text) } == 0 {
+        return Err(win32_error("ConvertSidToStringSidW"));
+    }
+    let mut len = 0usize;
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    let result = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    unsafe { LocalFree(text as windows_sys::Win32::Foundation::HLOCAL) };
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn child_process_sddl(user_token: windows_sys::Win32::Foundation::HANDLE) -> Result<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut self_token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_token) } == 0 {
+        return Err(win32_error("OpenProcessToken(self)"));
+    }
+    let self_sid = token_user_sid(self_token);
+    unsafe { CloseHandle(self_token) };
+    let self_sid = self_sid?;
+    let user_sid = token_user_sid(user_token)?;
+    Ok(format!(
+        "D:(A;;GA;;;SY)(A;;GA;;;{user_sid})(A;;0x101001;;;{self_sid})"
+    ))
 }
 
 /// Builds the child environment from the interactive user's profile and adds
@@ -305,15 +514,28 @@ fn windows_spawn_in_active_session(
 fn environment_block(
     token: windows_sys::Win32::Foundation::HANDLE,
     extra: &[(String, String)],
+    required: bool,
 ) -> Result<Vec<u16>> {
     use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
     use windows_sys::Win32::System::Environment::{
         CreateEnvironmentBlock, DestroyEnvironmentBlock,
     };
 
     let mut raw: *mut c_void = std::ptr::null_mut();
     let mut entries: Vec<String> = Vec::new();
-    if unsafe { CreateEnvironmentBlock(&mut raw, token, 0) } != 0 {
+    let impersonating = unsafe { ImpersonateLoggedOnUser(token) } != 0;
+    let loaded = unsafe { CreateEnvironmentBlock(&mut raw, token, 0) };
+    let load_error = if loaded == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    if impersonating {
+        unsafe { RevertToSelf() };
+    }
+    if loaded != 0 {
         unsafe {
             let mut current = raw as *const u16;
             while *current != 0 {
@@ -328,6 +550,13 @@ fn environment_block(
             }
             DestroyEnvironmentBlock(raw);
         }
+    } else if required {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "spawn",
+            format!("CreateEnvironmentBlock failed for desktop user (win32 error {load_error})"),
+        )
+        .with_sys_error(load_error as i32));
     }
     entries.retain(|entry| {
         let key = entry.split_once('=').map(|(key, _)| key).unwrap_or(entry);

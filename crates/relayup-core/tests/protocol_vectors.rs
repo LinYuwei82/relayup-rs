@@ -1,6 +1,6 @@
 //! Byte-identical comparison against the shared C++ protocol vectors
 //! (`tests/vectors/protocol_vectors.json`, mirrored from the relayup C++
-//! repository). Any change to health v2 or helper v3 serialization must keep
+//! repository). Any change to health v2 or helper v4 serialization must keep
 //! these green or update the vector file in both repositories together.
 
 use relayup_core::health::health_message;
@@ -73,6 +73,24 @@ fn helper_requests_match_the_cpp_reference_byte_for_byte() {
         // The semantic block names the on-wire member payload_file, which is
         // the in-memory payload_name.
         journal.payload_name = block["payload_file"].as_str().unwrap().to_string();
+        journal.preserved_paths = block["preserved_paths"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        journal.preserved_carried = block["preserved_carried"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         journal.revision = block["revision"].as_u64().unwrap();
         journal.state = match block["state"].as_str().unwrap() {
             "prepared" => JournalState::Prepared,

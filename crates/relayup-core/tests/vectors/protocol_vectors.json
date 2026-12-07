@@ -1,5 +1,5 @@
 {
-  "_comment": "relayup 协议共享向量：锁定 health v2 消息与 helper v3 请求/回复的规范 JSON 序列化。expected 为 C++ 参考实现的逐字节输出（键序排序、尾随换行；journal 独立序列化时带 2 空格缩进，helper 报文内嵌时为紧凑形式）；journal 的线上字段名为 manifest_payload_b64（清单 payload 的规范 base64），而 helper_requests[].journal 块是语义期望值，沿用内存字段名 manifest_raw 表示同一段 payload 原文；update_id 由 derive_update_id(product, manifest_raw, manifest_signature) 派生以通过签名绑定自校验。relayup-rs 或其他实现消费同一文件比对；改动序列化时必须同步本文件。",
+  "_comment": "relayup 协议共享向量：锁定 health v2 消息与 helper v4 请求/回复的规范 JSON 序列化。expected 为 C++ 参考实现的逐字节输出（键序排序、尾随换行；journal 独立序列化时带 2 空格缩进，helper 报文内嵌时为紧凑形式）；journal 的线上字段名为 manifest_payload_b64（清单 payload 的规范 base64），而 helper_requests[].journal 块是语义期望值，沿用内存字段名 manifest_raw 表示同一段 payload 原文；update_id 由 derive_update_id(product, manifest_raw, manifest_signature) 派生以通过签名绑定自校验。relayup-rs 或其他实现消费同一文件比对；改动序列化时必须同步本文件。",
   "health_messages": [
     {
       "name": "ready",
@@ -28,14 +28,14 @@
       "ok": true,
       "code": "None",
       "message": "applied",
-      "expected": "{\n\"code\": \"None\",\n\"message\": \"applied\",\n\"ok\": true,\n\"relayup\": 3\n}\n"
+      "expected": "{\n\"code\": \"None\",\n\"message\": \"applied\",\n\"ok\": true,\n\"relayup\": 4\n}\n"
     },
     {
       "name": "rejected",
       "ok": false,
       "code": "PermissionDenied",
       "message": "客户端 SID S-1-5-21-1000 不被允许",
-      "expected": "{\n\"code\": \"PermissionDenied\",\n\"message\": \"客户端 SID S-1-5-21-1000 不被允许\",\n\"ok\": false,\n\"relayup\": 3\n}\n"
+      "expected": "{\n\"code\": \"PermissionDenied\",\n\"message\": \"客户端 SID S-1-5-21-1000 不被允许\",\n\"ok\": false,\n\"relayup\": 4\n}\n"
     }
   ],
   "helper_requests": [
@@ -60,7 +60,32 @@
         "health_nonce": "nonce-abc"
       },
       "payload_path": "/var/lib/relayup/work/payload/app.bin",
-      "expected": "{\n\"action\": \"apply\",\n\"payload\": \"/var/lib/relayup/work/payload/app.bin\",\n\"relayup\": 3,\n\"update\": {\n\"archive_sha256\": \"\",\n\"archive_size\": 0,\n\"artifact_sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n\"artifact_size\": 1024,\n\"child_pid\": 0,\n\"child_start_id\": \"\",\n\"from_build\": 120,\n\"from_version\": \"1.2.0\",\n\"health_nonce\": \"nonce-abc\",\n\"health_passed\": false,\n\"install_mode\": \"tree\",\n\"manifest_key_id\": \"k-2026\",\n\"manifest_payload_b64\": \"eyJ2ZXJzaW9uIjoiMS4zLjAifQ==\",\n\"manifest_signature\": \"c2ln\",\n\"payload_file\": \"payload\",\n\"platform_signature_code\": \"\",\n\"platform_signature_mode\": \"\",\n\"platform_signature_reason\": \"\",\n\"platform_signature_status\": \"\",\n\"product\": \"demo\",\n\"recovery_count\": 0,\n\"revision\": 7,\n\"schema\": 3,\n\"state\": \"prepared\",\n\"to_build\": 130,\n\"to_version\": \"1.3.0\",\n\"update_id\": \"09bd7941dbab81345f13f0c82d47a9131d9f1bcbd5440a1f319538de1e05744d\"\n}\n}\n"
+      "expected": "{\n\"action\": \"apply\",\n\"payload\": \"/var/lib/relayup/work/payload/app.bin\",\n\"relayup\": 4,\n\"update\": {\n\"archive_sha256\": \"\",\n\"archive_size\": 0,\n\"artifact_sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n\"artifact_size\": 1024,\n\"child_pid\": 0,\n\"child_start_id\": \"\",\n\"from_build\": 120,\n\"from_version\": \"1.2.0\",\n\"health_nonce\": \"nonce-abc\",\n\"health_passed\": false,\n\"install_mode\": \"tree\",\n\"manifest_key_id\": \"k-2026\",\n\"manifest_payload_b64\": \"eyJ2ZXJzaW9uIjoiMS4zLjAifQ==\",\n\"manifest_signature\": \"c2ln\",\n\"payload_file\": \"payload\",\n\"platform_signature_code\": \"\",\n\"platform_signature_mode\": \"\",\n\"platform_signature_reason\": \"\",\n\"platform_signature_status\": \"\",\n\"product\": \"demo\",\n\"recovery_count\": 0,\n\"revision\": 7,\n\"schema\": 4,\n\"state\": \"prepared\",\n\"to_build\": 130,\n\"to_version\": \"1.3.0\",\n\"update_id\": \"09bd7941dbab81345f13f0c82d47a9131d9f1bcbd5440a1f319538de1e05744d\"\n}\n}\n"
+    },
+    {
+      "name": "tree update with preserved paths",
+      "journal": {
+        "product": "demo",
+        "update_id": "09bd7941dbab81345f13f0c82d47a9131d9f1bcbd5440a1f319538de1e05744d",
+        "from_version": "1.2.0",
+        "from_build": 120,
+        "to_version": "1.3.0",
+        "to_build": 130,
+        "artifact_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "artifact_size": 1024,
+        "install_mode": "tree",
+        "payload_file": "payload",
+        "preserved_paths": ["data/app.db", "settings/config.ini"],
+        "preserved_carried": ["data/app.db"],
+        "manifest_raw": "{\"version\":\"1.3.0\"}",
+        "manifest_signature": "c2ln",
+        "manifest_key_id": "k-2026",
+        "state": "prepared",
+        "revision": 7,
+        "health_nonce": "nonce-abc"
+      },
+      "payload_path": "/var/lib/relayup/work/payload/app.bin",
+      "expected": "{\n\"action\": \"apply\",\n\"payload\": \"/var/lib/relayup/work/payload/app.bin\",\n\"relayup\": 4,\n\"update\": {\n\"archive_sha256\": \"\",\n\"archive_size\": 0,\n\"artifact_sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\n\"artifact_size\": 1024,\n\"child_pid\": 0,\n\"child_start_id\": \"\",\n\"from_build\": 120,\n\"from_version\": \"1.2.0\",\n\"health_nonce\": \"nonce-abc\",\n\"health_passed\": false,\n\"install_mode\": \"tree\",\n\"manifest_key_id\": \"k-2026\",\n\"manifest_payload_b64\": \"eyJ2ZXJzaW9uIjoiMS4zLjAifQ==\",\n\"manifest_signature\": \"c2ln\",\n\"payload_file\": \"payload\",\n\"platform_signature_code\": \"\",\n\"platform_signature_mode\": \"\",\n\"platform_signature_reason\": \"\",\n\"platform_signature_status\": \"\",\n\"preserved_carried\": [\n\"data/app.db\"\n],\n\"preserved_paths\": [\n\"data/app.db\",\n\"settings/config.ini\"\n],\n\"product\": \"demo\",\n\"recovery_count\": 0,\n\"revision\": 7,\n\"schema\": 4,\n\"state\": \"prepared\",\n\"to_build\": 130,\n\"to_version\": \"1.3.0\",\n\"update_id\": \"09bd7941dbab81345f13f0c82d47a9131d9f1bcbd5440a1f319538de1e05744d\"\n}\n}\n"
     }
   ]
 }

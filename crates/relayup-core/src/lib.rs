@@ -23,6 +23,8 @@ pub mod state;
 pub mod transaction;
 pub mod tree_delta;
 pub mod version;
+mod windows_acl;
+mod windows_relaunch;
 pub mod wire;
 
 pub use error::{Error, ErrorCode, Result};

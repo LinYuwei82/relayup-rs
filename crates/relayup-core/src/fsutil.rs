@@ -12,6 +12,7 @@ pub const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 pub fn remove_any(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+            make_tree_removable(path);
             fs::remove_dir_all(path).map_err(|error| {
                 Error::new(ErrorCode::Internal, "remove", error.to_string())
                     .with_sys_error(error.raw_os_error().unwrap_or(0))
@@ -23,6 +24,33 @@ pub fn remove_any(path: &Path) -> Result<()> {
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Payload and preserved directories can be read-only. `remove_dir_all` needs
+/// write+execute permission on every parent directory it unlinks from, so make
+/// a best-effort bottom-up pass before deletion. Failures are deliberately
+/// ignored here; the actual remove returns the authoritative OS error.
+fn make_tree_removable(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            make_tree_removable(&path);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(root) {
+            let mode = meta.permissions().mode();
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(mode | 0o700));
+        }
     }
 }
 

@@ -37,6 +37,12 @@ pub fn apply_journal(handoff_path: &Path, policy: &ApplyPolicy) -> Result<Journa
     if transaction.journal.state == JournalState::Prepared {
         transaction.enforce_no_downgrade()?;
     }
+    if transaction.journal.state == JournalState::Committed {
+        // A previous process may have died immediately after writing the
+        // committed bit, before removing old-side preserved sources.
+        transaction.commit()?;
+        return Ok(transaction.journal);
+    }
     if transaction.journal.state.is_terminal() {
         return Ok(transaction.journal);
     }
@@ -48,6 +54,152 @@ pub fn recover(handoff_path: &Path, policy: &ApplyPolicy) -> Result<Journal> {
     apply_journal(handoff_path, policy)
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RecoveryScan {
+    pub discovered: usize,
+    pub attempted: usize,
+    pub already_terminal: usize,
+    pub recovered: usize,
+    pub failed: usize,
+}
+
+/// Scan both transaction mirrors and top-level handoffs. Mirrors win for an
+/// update id because they carry the latest `preserved_carried` progress.
+pub fn recover_pending(policy: &ApplyPolicy) -> Result<RecoveryScan> {
+    policy.validate()?;
+    let install_parent = policy
+        .install_root
+        .parent()
+        .unwrap_or(&policy.install_root)
+        .to_path_buf();
+    let roots = vec![policy.work_root.clone(), install_parent.clone()];
+    let prefix = format!(
+        ".relayup-rs-{}-",
+        crate::fsutil::sanitize_product(&policy.product)
+    );
+    // `update_id` only binds the signed manifest: retries of the same feed
+    // intentionally share it. The nonce in the transaction directory keeps
+    // those runs distinct, so it must also be part of the scan identity.
+    struct Candidate {
+        path: PathBuf,
+        top_level: bool,
+    }
+    let mut candidates: std::collections::BTreeMap<PathBuf, Candidate> =
+        std::collections::BTreeMap::new();
+    fn insert_candidate(
+        candidates: &mut std::collections::BTreeMap<PathBuf, Candidate>,
+        group: PathBuf,
+        path: PathBuf,
+        top_level: bool,
+    ) {
+        let group = crate::policy::normalize_lexically(&group);
+        match candidates.get_mut(&group) {
+            Some(current) if top_level && !current.top_level => {
+                // A top-level handoff is always the write-back target. `open`
+                // still merges the newer mirror for persisted progress.
+                *current = Candidate { path, top_level };
+            }
+            Some(_) => {}
+            None => {
+                candidates.insert(group, Candidate { path, top_level });
+            }
+        }
+    }
+    for root in roots {
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                if root == install_parent {
+                    // During the swap the install root may be absent, but its
+                    // parent is still required by policy.validate above.
+                    return Err(error.into());
+                }
+                // A missing work root is normal before the first handoff.
+                if !root.exists() {
+                    continue;
+                }
+                return Err(error.into());
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && path.is_dir() {
+                let mirror = path.join("journal").join("journal.json");
+                match journal::read(&mirror) {
+                    Ok(journal) if journal.product == policy.product => {
+                        let group =
+                            policy.transaction_root(&journal.update_id, &journal.health_nonce);
+                        insert_candidate(&mut candidates, group, mirror, false);
+                    }
+                    Ok(_) => {}
+                    // A corrupt mirror has no trustworthy product/id, but it
+                    // is still a discovered transaction and must fail loudly.
+                    Err(_) => insert_candidate(&mut candidates, path, mirror, false),
+                }
+            } else if name.starts_with("journal-") && name.ends_with(".json") {
+                match journal::read(&path) {
+                    Ok(journal) if journal.product == policy.product => {
+                        let group =
+                            policy.transaction_root(&journal.update_id, &journal.health_nonce);
+                        insert_candidate(&mut candidates, group, path, true);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        // Keep an unreadable handoff as its own candidate:
+                        // without its nonce we cannot safely merge it with a
+                        // transaction directory.
+                        insert_candidate(&mut candidates, path.clone(), path, true);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut scan = RecoveryScan {
+        discovered: candidates.len(),
+        ..RecoveryScan::default()
+    };
+    let mut first_error: Option<Error> = None;
+    for candidate in candidates.values() {
+        let path = &candidate.path;
+        let current = match journal::read(path) {
+            Ok(journal) => journal,
+            Err(error) => {
+                scan.failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+        };
+        if current.state.is_terminal() && current.state != JournalState::Committed {
+            scan.already_terminal += 1;
+            continue;
+        }
+        scan.attempted += 1;
+        match apply_journal(path, policy) {
+            Ok(journal) if journal.state.is_terminal() => scan.recovered += 1,
+            Ok(_) => {}
+            Err(error) => {
+                scan.failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(mut error) = first_error {
+        error.message.push_str(&format!(
+            "（共 {} 个 pending 事务恢复失败，已继续处理其余事务）",
+            scan.failed
+        ));
+        return Err(error);
+    }
+    Ok(scan)
+}
+
 impl Transaction {
     fn open(handoff_path: &Path, mut journal: Journal, policy: &ApplyPolicy) -> Result<Self> {
         policy.validate()?;
@@ -56,12 +208,11 @@ impl Transaction {
             return Err(Error::new(
                 ErrorCode::InvalidJournal,
                 "journal",
-                format!(
-                    "journal product {} does not match policy product {}",
-                    journal.product, policy.product
-                ),
+                "journal product does not match trusted policy",
             ));
         }
+        policy.authorize_preserved(&journal.preserved_paths)?;
+        policy.validate_staging_root(&policy.staging_root(&journal.update_id))?;
         let root = policy.transaction_root(&journal.update_id, &journal.health_nonce);
         let journal_dir = root.join("journal");
         fs::create_dir_all(&journal_dir)?;
@@ -78,6 +229,10 @@ impl Transaction {
                 journal = mirrored;
             }
         }
+        // The mirror can be older or newer than the handoff. Re-authorize the
+        // selected self-declared request after that merge, before any move.
+        journal.validate_identity()?;
+        policy.authorize_preserved(&journal.preserved_paths)?;
         Ok(Self {
             journal,
             policy: policy.clone(),
@@ -192,6 +347,10 @@ impl Transaction {
 
         match self.journal.install_mode {
             InstallMode::Tree => {
+                // Set the root DACL before copying children so inherited ACEs
+                // propagate to every file created below it.
+                fs::create_dir_all(&self.new_path)?;
+                self.stage_landed_acl(true)?;
                 fsutil::copy_tree_limited(
                     &payload,
                     &self.new_path,
@@ -217,6 +376,7 @@ impl Transaction {
                     &self.new_path,
                     self.policy.max_payload_bytes,
                 )?;
+                self.stage_landed_acl(false)?;
                 if copied != self.journal.artifact_size {
                     let _ = fsutil::remove_any(&self.new_path);
                     return Err(Error::new(
@@ -260,6 +420,9 @@ impl Transaction {
             ));
         }
         self.transition(JournalState::Applying)?;
+        if self.new_path.exists() {
+            self.stage_landed_acl(self.journal.install_mode == InstallMode::Tree)?;
+        }
 
         // A leftover `old` means a previous attempt stopped between renames.
         if self.old_path.exists() {
@@ -284,55 +447,210 @@ impl Transaction {
         failpoint::hold("after_install_to_old");
 
         if !self.new_path.exists() {
-            self.restore_old_after_failed_swap()?;
-            return Err(Error::new(
+            let cause = Error::new(
                 ErrorCode::InvalidState,
                 "apply",
                 "materialized payload is missing before swap",
-            ));
+            );
+            return Err(self.swap_failure(cause));
+        }
+        if self.journal.install_mode == InstallMode::Tree {
+            if let Err(error) = self.carry_preserved() {
+                // The old root is intact at `old/`; converge through the same
+                // rollback matrix instead of leaving an applying transaction.
+                return Err(self.swap_failure(error));
+            }
         }
         if let Err(error) = fs::rename(&self.new_path, &install) {
-            self.restore_old_after_failed_swap()?;
-            return Err(Error::new(
+            let cause = Error::new(
                 ErrorCode::FileLocked,
                 "apply",
                 format!("failed to move new entity into place: {error}"),
             )
-            .with_sys_error(error.raw_os_error().unwrap_or(0)));
+            .with_sys_error(error.raw_os_error().unwrap_or(0));
+            return Err(self.swap_failure(cause));
         }
         failpoint::hit("after_new_to_install");
         self.transition(JournalState::Applied)
     }
 
-    fn restore_old_after_failed_swap(&mut self) -> Result<()> {
-        let install = self.policy.install_entity(self.journal.install_mode);
-        if !install.exists() && self.old_path.exists() {
-            fs::rename(&self.old_path, &install)?;
-            self.transition(JournalState::RolledBack)?;
+    /// old/<rel> -> new/<rel>.relayup-preserved -> new/<rel>. The old copy is
+    /// retained until after `committed` so a health-failure rollback restores
+    /// exactly the original tree.
+    fn carry_preserved(&mut self) -> Result<()> {
+        if self.journal.preserved_paths.is_empty() {
             return Ok(());
         }
-        self.transition(JournalState::RollbackPending)
+        let mut advanced = false;
+        let mut requested = self.journal.preserved_paths.clone();
+        // Parents first so an overlapping child request is applied into the
+        // carried parent rather than being replaced by it afterwards.
+        requested.sort_by_key(|relative| Path::new(relative).components().count());
+        for relative in requested {
+            let rel = Path::new(&relative);
+            // The trusted ceiling was checked against the live install tree;
+            // old/new are different entities and must be checked again before
+            // following any of their parent components.
+            crate::policy::reject_links_along(&self.old_path, rel)?;
+            crate::policy::reject_links_along(&self.new_path, rel)?;
+            let source = self.old_path.join(rel);
+            let landing = self.new_path.join(rel);
+            let mut scratch_os = landing.as_os_str().to_os_string();
+            scratch_os.push(".relayup-preserved");
+            let scratch = PathBuf::from(scratch_os);
+            let done = self.journal.preserved_carried.contains(&relative);
+            let lost = done && !scratch.exists() && !landing.exists();
+            if lost {
+                transaction_note(&self.policy, &format!("preserved re-carry: {relative}"));
+            }
+            if !done || lost {
+                if !source.exists() {
+                    if lost {
+                        return Err(Error::new(
+                            ErrorCode::NotFound,
+                            "preserve",
+                            "preserved scratch, landing and old source are all missing",
+                        ));
+                    }
+                    transaction_note(&self.policy, &format!("preserved missing: {relative}"));
+                    continue;
+                }
+                fsutil::remove_any(&scratch)?;
+                if let Some(parent) = scratch.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                copy_preserved_entity(&source, &scratch).map_err(|error| {
+                    Error::new(
+                        error.code,
+                        "preserve",
+                        format!(
+                            "failed to copy preserved item {relative}: {}",
+                            error.message
+                        ),
+                    )
+                    .with_sys_error(error.sys_error)
+                })?;
+                make_tree_writable(&scratch)?;
+                if !done {
+                    self.journal.preserved_carried.push(relative.clone());
+                    self.journal.preserved_carried =
+                        journal::normalize_preserved(&self.journal.preserved_carried);
+                    self.persist()?;
+                    advanced = true;
+                }
+                failpoint::hit("preserve-copy");
+                failpoint::hold("preserve-copy");
+            }
+            if !scratch.exists() {
+                continue;
+            }
+            if landing.exists() {
+                fsutil::remove_any(&landing).map_err(|error| {
+                    Error::new(
+                        error.code,
+                        "preserve",
+                        format!(
+                            "failed to make room for preserved item {relative}: {}",
+                            error.message
+                        ),
+                    )
+                })?;
+            }
+            make_entity_movable(&scratch)?;
+            fs::rename(&scratch, &landing).map_err(|error| {
+                Error::new(
+                    ErrorCode::FileLocked,
+                    "preserve",
+                    format!("failed to move preserved item {relative} into place: {error}"),
+                )
+                .with_sys_error(error.raw_os_error().unwrap_or(0))
+            })?;
+        }
+        self.restore_preserved_modes()?;
+        if advanced {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    fn restore_preserved_modes(&self) -> Result<()> {
+        // `make_tree_writable` temporarily relaxes every directory in each
+        // carried subtree. Restore all of them, children before parents, from
+        // the untouched old tree; requested roots alone are insufficient.
+        let mut roots = self.journal.preserved_paths.clone();
+        roots.sort_by_key(|relative| Path::new(relative).components().count());
+        for relative in roots {
+            let source = self.old_path.join(Path::new(&relative));
+            let destination = self.new_path.join(Path::new(&relative));
+            if source.is_dir() && destination.is_dir() {
+                restore_tree_modes(&source, &destination)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_preserved_sources(&self) {
+        if self.journal.install_mode != InstallMode::Tree {
+            return;
+        }
+        for relative in &self.journal.preserved_carried {
+            let source = self.old_path.join(Path::new(relative));
+            if !source.exists() {
+                continue;
+            }
+            if let Err(error) = fsutil::remove_any(&source) {
+                transaction_note(
+                    &self.policy,
+                    &format!(
+                        "preserved source remove failed: {relative} sys={} reason={}",
+                        error.sys_error, error.message
+                    ),
+                );
+            }
+        }
+    }
+
+    fn swap_failure(&mut self, cause: Error) -> Error {
+        match self.rollback_after(None, &cause) {
+            Ok(()) => cause,
+            Err(rollback_error) => append_cause(rollback_error, &cause),
+        }
     }
 
     fn recover_applying(&mut self) -> Result<()> {
         self.journal.recovery_count = self.journal.recovery_count.saturating_add(1);
         let install = self.policy.install_entity(self.journal.install_mode);
-        let install_hash = if install.exists() {
-            Some(sha256_entity(
-                &install,
-                self.journal.install_mode == InstallMode::Tree,
-            )?)
-        } else {
-            None
-        };
+        if self.journal.install_mode == InstallMode::Tree && self.new_path.exists() {
+            // Old root is at `old/` and the new tree has not been renamed yet.
+            // Re-entering swap is idempotent: leftover old is moved to rejected
+            // only when install exists, and carry_preserved reconciles every
+            // scratch/landing/source combination.
+            if install.exists() && self.old_path.exists() {
+                return Err(Error::new(
+                    ErrorCode::InvalidJournal,
+                    "recover",
+                    "install and old both exist while new remains in transaction",
+                ));
+            }
+            if !install.exists() && self.old_path.exists() {
+                if let Err(error) = self.carry_preserved() {
+                    return Err(self.swap_failure(error));
+                }
+                self.stage_landed_acl(self.journal.install_mode == InstallMode::Tree)?;
+                fs::rename(&self.new_path, &install)?;
+                self.transition(JournalState::Applied)?;
+                return Ok(());
+            }
+        }
 
-        if install_hash.as_deref() == Some(self.journal.artifact_sha256.as_str()) {
+        // The new entity is already installed. Do not hash-compare here:
+        // preserved files intentionally change the artifact hash.
+        if !self.new_path.exists() && install.exists() {
             self.transition(JournalState::Applied)?;
             return Ok(());
         }
         if self.old_path.exists() {
             self.rollback_inner()?;
-            self.transition(JournalState::RolledBack)?;
             return Ok(());
         }
         if install.exists() {
@@ -343,6 +661,7 @@ impl Transaction {
             return Ok(());
         }
         if self.new_path.exists() && !install.exists() {
+            self.stage_landed_acl(self.journal.install_mode == InstallMode::Tree)?;
             fs::rename(&self.new_path, &install)?;
             self.transition(JournalState::Applied)?;
             return Ok(());
@@ -358,12 +677,13 @@ impl Transaction {
         self.transition(JournalState::HealthWait)?;
         let relaunch = self.policy.relaunch_path();
         if !relaunch.exists() {
-            self.rollback(None)?;
-            return Err(Error::new(
+            let cause = Error::new(
                 ErrorCode::NotFound,
                 "health",
                 format!("relaunch executable {} is missing", relaunch.display()),
-            ));
+            );
+            self.rollback_after(None, &cause)?;
+            return Err(cause);
         }
 
         let server = match HealthServer::bind_with_session_acl(
@@ -372,7 +692,7 @@ impl Transaction {
         ) {
             Ok(server) => server,
             Err(error) => {
-                self.rollback(None)?;
+                self.rollback_after(None, &error)?;
                 return Err(error);
             }
         };
@@ -384,23 +704,40 @@ impl Transaction {
             (ENV_NONCE.to_string(), self.journal.health_nonce.clone()),
             (ENV_BUILD.to_string(), self.journal.to_build.to_string()),
         ];
-        let mut child = match process::spawn_relaunch(
+        #[cfg(windows)]
+        let client_token = Some(self.policy.relaunch_token).filter(|token| !token.is_null());
+        #[cfg(not(windows))]
+        let client_token = None;
+        let mut spawned = match process::spawn_relaunch_with_audit(
             &relaunch,
             &self.policy.relaunch_args,
             &self.policy.install_root,
             &environment,
             self.policy.relaunch_in_active_session,
+            client_token,
         ) {
-            Ok(child) => child,
+            Ok(spawned) => spawned,
             Err(error) => {
-                self.rollback(None)?;
-                return Err(Error::new(
+                transaction_note(&self.policy, &format!("relaunch failed: {}", error.message));
+                let cause = Error::new(
                     ErrorCode::Internal,
                     "health",
                     format!("failed to relaunch {}: {error}", relaunch.display()),
-                ));
+                );
+                self.rollback_after(None, &cause)?;
+                return Err(cause);
             }
         };
+        #[cfg(windows)]
+        {
+            if !spawned.privilege_audit.is_empty() {
+                transaction_note(&self.policy, &spawned.privilege_audit);
+            }
+            if !spawned.api.is_empty() {
+                transaction_note(&self.policy, &format!("relaunch api={}", spawned.api));
+            }
+        }
+        let mut child = spawned.child.take().expect("successful spawn has a child");
 
         self.journal.child_pid = child.id() as u64;
         self.journal.child_start_id = process::start_id(child.id());
@@ -428,21 +765,36 @@ impl Transaction {
                     HealthStatus::Failure => {
                         let reason = pending.report.reason.clone();
                         let _ = pending.ack(false, &reason);
-                        self.rollback(Some(&mut child))?;
+                        let cause = Error::new(
+                            ErrorCode::Cancelled,
+                            "health",
+                            format!("application reported failure: {reason}"),
+                        );
+                        self.rollback_after(Some(&mut child), &cause)?;
                         return Ok(());
                     }
                 },
                 Ok(None) => {}
-                Err(_) => {
+                Err(error) => {
                     // Invalid or unreadable report: never treat it as ready.
-                    self.rollback(Some(&mut child))?;
+                    let cause = Error::new(
+                        error.code,
+                        "health",
+                        format!("invalid or unreadable health report: {}", error.message),
+                    );
+                    self.rollback_after(Some(&mut child), &cause)?;
                     return Ok(());
                 }
             }
 
             match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.rollback(None)?;
+                Ok(Some(status)) => {
+                    let cause = Error::new(
+                        ErrorCode::Cancelled,
+                        "health",
+                        format!("new application exited before becoming ready: {status}"),
+                    );
+                    self.rollback_after(None, &cause)?;
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -456,7 +808,12 @@ impl Transaction {
             }
 
             if Instant::now() >= deadline {
-                self.rollback(Some(&mut child))?;
+                let cause = Error::new(
+                    ErrorCode::Timeout,
+                    "health",
+                    "timed out waiting for a valid ready report",
+                );
+                self.rollback_after(Some(&mut child), &cause)?;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -482,6 +839,15 @@ impl Transaction {
         self.rollback(None)
     }
 
+    fn rollback_after(
+        &mut self,
+        child: Option<&mut process::ChildHandle>,
+        cause: &Error,
+    ) -> Result<()> {
+        self.rollback(child)
+            .map_err(|rollback_error| append_cause(rollback_error, cause))
+    }
+
     fn rollback(&mut self, child: Option<&mut process::ChildHandle>) -> Result<()> {
         self.transition(JournalState::RollbackPending)?;
         if let Some(child) = child {
@@ -503,25 +869,46 @@ impl Transaction {
                 }
             }
         }
-        self.rollback_inner()?;
-        self.transition(JournalState::RolledBack)
+        self.rollback_inner()
     }
 
     fn rollback_inner(&mut self) -> Result<()> {
+        let restored_old = self.restore_old_entity()?;
+        // Match C++: `rolled_back` records that the filesystem was restored,
+        // not that the old process started successfully. A relaunch error is
+        // logged and returned for this attempt, but must not turn the already
+        // restored filesystem back into a retryable rollback_pending state.
+        self.transition(JournalState::RolledBack)?;
+        if restored_old {
+            self.relaunch_old_after_rollback()?;
+        }
+        Ok(())
+    }
+
+    /// Returns true only when this call moved `old/` back into the install
+    /// position. Existing-install and first-install rollbacks return false.
+    fn restore_old_entity(&mut self) -> Result<bool> {
         let install = self.policy.install_entity(self.journal.install_mode);
         if !self.old_path.exists() {
-            // First install (or a rollback that already restored the old
-            // entity): there is nothing to move back. Keep the install root
-            // untouched so a first-install failure keeps the new entity for
-            // inspection, and let the caller finish in RolledBack instead of
-            // leaving an empty root stuck in RollbackPending.
-            if install.exists() {
-                return Ok(());
+            // Crash after both rollback renames but before `rolled_back` was
+            // persisted: old/ is gone, the new entity is in rejected/, and the
+            // restored old entity occupies the install position. Recovery must
+            // still perform the one old-process launch for this attempt.
+            let restored_before_crash =
+                install.exists() && !self.new_path.exists() && self.rejected_path.exists();
+            // First install after the new entity was already installed: keep
+            // it for inspection. Before swap, `new/` is still in the transaction
+            // directory and there was no old entity to restore either.
+            if restored_before_crash {
+                return Ok(true);
+            }
+            if install.exists() || self.new_path.exists() {
+                return Ok(false);
             }
             return Err(Error::new(
                 ErrorCode::InvalidJournal,
                 "rollback",
-                "old entity is missing and the install root has no entity to preserve",
+                "old entity is missing and neither install nor new payload exists",
             ));
         }
         if install.exists() {
@@ -543,7 +930,66 @@ impl Transaction {
             )
             .with_sys_error(error.raw_os_error().unwrap_or(0))
         })?;
-        Ok(())
+        Ok(true)
+    }
+
+    fn relaunch_old_after_rollback(&self) -> Result<()> {
+        let relaunch = self.policy.relaunch_path();
+        if !relaunch.exists() {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "rollback",
+                format!("旧版恢复后找不到重启程序 {}", relaunch.display()),
+            ));
+        }
+        // Empty values make the old process ignore a stale handshake without
+        // depending on platform-specific environment removal semantics.
+        let environment = vec![
+            (ENV_ENDPOINT.to_string(), String::new()),
+            (ENV_UPDATE_ID.to_string(), String::new()),
+            (ENV_NONCE.to_string(), String::new()),
+        ];
+        let result = process::spawn_relaunch_with_audit(
+            &relaunch,
+            &self.policy.relaunch_args,
+            &self.policy.install_root,
+            &environment,
+            self.policy.relaunch_in_active_session,
+            #[cfg(windows)]
+            Some(self.policy.relaunch_token).filter(|token| !token.is_null()),
+            #[cfg(not(windows))]
+            None,
+        );
+        match result {
+            Ok(spawned) => {
+                #[cfg(windows)]
+                {
+                    if !spawned.privilege_audit.is_empty() {
+                        transaction_note(&self.policy, &spawned.privilege_audit);
+                    }
+                    if !spawned.api.is_empty() {
+                        transaction_note(
+                            &self.policy,
+                            &format!("relaunch old api={}", spawned.api),
+                        );
+                    }
+                }
+                let _ = spawned.child;
+                Ok(())
+            }
+            Err(error) => {
+                transaction_note(
+                    &self.policy,
+                    &format!("relaunch old failed: {}", error.message),
+                );
+                Err(Error::new(
+                    error.code,
+                    "rollback",
+                    format!("旧版已恢复，但重启旧程序失败：{error}"),
+                )
+                .with_sys_error(error.sys_error))
+            }
+        }
     }
 
     fn enforce_no_downgrade(&self) -> Result<()> {
@@ -602,12 +1048,246 @@ impl Transaction {
     }
 
     fn commit(&mut self) -> Result<()> {
-        self.record_applied_build()?;
-        self.transition(JournalState::Committed)?;
+        if self.journal.state != JournalState::Committed {
+            self.record_applied_build()?;
+            self.transition(JournalState::Committed)?;
+            failpoint::hit("commit");
+        }
+        self.drop_preserved_sources();
         if self.policy.keep_backups == 0 {
-            let _ = fsutil::remove_any(&self.old_path);
-            let _ = fsutil::remove_any(&self.rejected_path);
+            if let Err(error) = fsutil::remove_any(&self.old_path) {
+                transaction_note(
+                    &self.policy,
+                    &format!(
+                        "entity remove failed: old sys={} reason={}",
+                        error.sys_error, error.message
+                    ),
+                );
+            }
+            if let Err(error) = fsutil::remove_any(&self.rejected_path) {
+                transaction_note(
+                    &self.policy,
+                    &format!(
+                        "entity remove failed: rejected sys={} reason={}",
+                        error.sys_error, error.message
+                    ),
+                );
+            }
         }
         Ok(())
+    }
+}
+
+impl Transaction {
+    fn stage_landed_acl(&self, target_is_directory: bool) -> Result<()> {
+        let baseline = &self.policy.install_root;
+        match crate::windows_acl::stage_transaction_dacl(
+            &self.new_path,
+            baseline,
+            target_is_directory,
+        ) {
+            Ok(audit) => {
+                #[cfg(windows)]
+                transaction_note(&self.policy, &format!("transaction acl staged: {audit}"));
+                #[cfg(not(windows))]
+                let _ = audit;
+                Ok(())
+            }
+            Err(fault) => {
+                #[cfg(windows)]
+                transaction_note(
+                    &self.policy,
+                    &format!(
+                        "transaction acl staged: source=unknown users=absent entries=0/0 \
+                         inherit=0 failed=1 code={} sys={} reason={}",
+                        fault.code.as_str(),
+                        fault.sys_error,
+                        fault.message
+                    ),
+                );
+                Err(Error::new(
+                    ErrorCode::PermissionDenied,
+                    "materialize",
+                    format!(
+                        "无法为事务落地文件定型访问权：{}（原因：{}）",
+                        self.new_path.display(),
+                        fault.message
+                    ),
+                )
+                .with_sys_error(fault.sys_error))
+            }
+        }
+    }
+}
+
+fn append_cause(mut error: Error, cause: &Error) -> Error {
+    error
+        .message
+        .push_str(&format!("；回滚前原因：{}: {}", cause.stage, cause.message));
+    error
+}
+
+fn transaction_note(policy: &ApplyPolicy, line: &str) {
+    eprintln!("{line}");
+    if policy.work_root.as_os_str().is_empty() {
+        return;
+    }
+    if fs::create_dir_all(&policy.work_root).is_err() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(policy.work_root.join("relayup.log"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn copy_preserved_entity(source: &Path, destination: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(source)?;
+    if crate::policy::path_is_link(source)? || !meta.file_type().is_file() && !meta.is_dir() {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "preserve",
+            "preserved item must be a regular file or directory without links",
+        ));
+    }
+    if meta.is_dir() {
+        // No payload-wide quota applies to pre-existing user data; copy the
+        // actual old tree while retaining its file modes and rejecting links.
+        copy_preserved_tree(source, destination)
+    } else {
+        fsutil::copy_file_limited(source, destination, u64::MAX).map(|_| ())
+    }
+}
+
+fn copy_preserved_tree(source: &Path, destination: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(source)?;
+    if crate::policy::path_is_link(source)? {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "preserve",
+            "preserved directories must not contain symbolic links",
+        ));
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_preserved_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        // Make a read-only source directory writable long enough to create
+        // children, then restore its original mode after the last entry.
+        copy_tree_permissions(source, destination)?;
+    } else if meta.is_file() {
+        fsutil::copy_file_limited(source, destination, u64::MAX)?;
+    } else {
+        return Err(Error::new(
+            ErrorCode::PermissionDenied,
+            "preserve",
+            "preserved tree contains a special file",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_tree_writable(root: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(root)?;
+    if meta.is_dir() {
+        fs::set_permissions(
+            root,
+            fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
+        )?;
+        for entry in fs::read_dir(root)? {
+            make_tree_writable(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_tree_writable(_root: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_entity_movable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mode = meta.permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restore_tree_modes(source: &Path, destination: &Path) -> Result<()> {
+    // `old/` remains untouched until after commit, including its original
+    // permission bits, so recovery can always restore the authoritative mode.
+    let source_meta = fs::symlink_metadata(source)?;
+    if source_meta.is_dir() {
+        for entry in fs::read_dir(source)? {
+            let source_child = entry?.path();
+            let child_meta = fs::symlink_metadata(&source_child)?;
+            if child_meta.is_dir() {
+                let file_name = source_child.file_name().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidState,
+                        "preserve",
+                        "invalid preserved child",
+                    )
+                })?;
+                restore_tree_modes(&source_child, &destination.join(file_name))?;
+            }
+        }
+        fs::set_permissions(destination, source_meta.permissions())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_entity_movable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restore_tree_modes(_source: &Path, _destination: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_tree_permissions(source: &Path, destination: &Path) -> Result<()> {
+    fs::set_permissions(destination, fs::metadata(source)?.permissions())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn copy_tree_permissions(_source: &Path, _destination: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_error_keeps_its_code_and_appends_original_cause() {
+        let rollback = Error::new(ErrorCode::FileLocked, "rollback", "new process is alive")
+            .retryable()
+            .with_sys_error(13);
+        let cause = Error::new(ErrorCode::Timeout, "health", "ready report timed out");
+        let combined = append_cause(rollback, &cause);
+        assert_eq!(combined.code, ErrorCode::FileLocked);
+        assert!(combined.retryable);
+        assert_eq!(combined.sys_error, 13);
+        assert!(combined.message.contains("new process is alive"));
+        assert!(combined
+            .message
+            .contains("回滚前原因：health: ready report timed out"));
     }
 }

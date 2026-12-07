@@ -33,6 +33,9 @@ pub struct PolicyArgs {
     pub relaunch_exe: String,
     #[arg(long = "relaunch-arg", allow_hyphen_values = true)]
     pub relaunch_args: Vec<String>,
+    /// Install-root-relative path to carry across a tree update; repeatable.
+    #[arg(long = "preserve", value_name = "RELATIVE_PATH")]
+    pub preserved_paths: Vec<String>,
     #[arg(long = "public-key", required = true)]
     pub public_keys: Vec<String>,
     #[arg(long, default_value_t = 30_000)]
@@ -55,6 +58,7 @@ impl PolicyArgs {
             work_root: self.work_root.clone(),
             relaunch_exe: self.relaunch_exe.clone(),
             relaunch_args: self.relaunch_args.clone(),
+            preserved_paths: self.preserved_paths.clone(),
             manifest_public_keys: self.public_keys.clone(),
             health_timeout: Duration::from_millis(self.health_timeout_ms),
             health_grace: Duration::from_millis(self.health_grace_ms),
@@ -62,6 +66,8 @@ impl PolicyArgs {
             max_payload_bytes: self.max_payload_bytes,
             max_payload_files: self.max_payload_files,
             relaunch_in_active_session: false,
+            #[cfg(windows)]
+            relaunch_token: std::ptr::null_mut(),
         };
         policy.validate()?;
         Ok(policy)

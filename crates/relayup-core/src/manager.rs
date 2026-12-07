@@ -1,7 +1,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::events::{EventSink, UpdateEvent};
 use crate::journal::{self, Journal};
-use crate::manifest::Manifest;
+use crate::manifest::{InstallMode, Manifest};
 use crate::policy::ApplyPolicy;
 use crate::process::{self, SpawnOptions};
 use crate::provider::{ManifestBundle, StageLimits, UpdateProvider};
@@ -359,7 +359,17 @@ impl UpdateManager {
         }
         let manifest = &staged.checked.bundle.manifest;
         let update_id = staged.checked.update_id.clone();
-        let journal = Journal::new(
+        policy.validate_staging_root(&staged.staging_root)?;
+        let preserved_paths = journal::normalize_preserved(&policy.preserved_paths);
+        if manifest.artifact.install_mode == InstallMode::File && !preserved_paths.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InvalidState,
+                "handoff",
+                "preserved_paths require tree install mode",
+            ));
+        }
+        policy.authorize_preserved(&preserved_paths)?;
+        let mut journal = Journal::new(
             &manifest.product,
             &staged.checked.current_version,
             staged.checked.current_build,
@@ -373,6 +383,7 @@ impl UpdateManager {
             &staged.checked.key_id,
             &state::random_id(),
         );
+        journal.preserved_paths = preserved_paths;
         let journal_path = journal::journal_path(&self.work_root, &update_id);
         journal::write(&journal, &journal_path)?;
         Ok((journal, journal_path))
@@ -424,6 +435,10 @@ impl UpdateManager {
         for arg in &policy.relaunch_args {
             args.push("--relaunch-arg".to_string());
             args.push(arg.clone());
+        }
+        for relative in &policy.preserved_paths {
+            args.push("--preserve".to_string());
+            args.push(relative.clone());
         }
 
         let result = process::spawn_detached(
