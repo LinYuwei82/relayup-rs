@@ -1,9 +1,14 @@
-//! Minimal C ABI for embedders that cannot use the Rust API directly.
+//! C ABI for embedders that cannot use the Rust API directly.
 //!
-//! Strings are UTF-8 JSON; every returned pointer is owned by the caller and
-//! must be released with [`relayup_rs_free_string`]. The ABI deliberately
-//! covers `check` only: apply/handoff stays in `relayup-updater`, which any
-//! language can spawn.
+//! ABI 5 exposes the manager lifecycle and owned check/error strings. The
+//! legacy `relayup_rs_*` JSON helpers remain source and binary compatible.
+
+// The C header defines pointer validity and ownership for every entry point.
+#![allow(clippy::missing_safety_doc)]
+
+mod abi5;
+
+pub use abi5::*;
 
 use relayup_core::error::{Error, ErrorCode, Result};
 use relayup_core::provider::file::FileProvider;
@@ -30,7 +35,7 @@ unsafe fn text(pointer: *const c_char, name: &str) -> Result<String> {
         ));
     }
     // SAFETY: the caller guarantees a valid NUL-terminated string (see # Safety).
-    CStr::from_ptr(pointer)
+    unsafe { CStr::from_ptr(pointer) }
         .to_str()
         .map(str::to_string)
         .map_err(|_| {
@@ -56,7 +61,7 @@ pub extern "C" fn relayup_rs_version() -> *mut c_char {
 pub unsafe extern "C" fn relayup_rs_free_string(pointer: *mut c_char) {
     if !pointer.is_null() {
         // SAFETY: the pointer came from CString::into_raw in this library.
-        drop(CString::from_raw(pointer));
+        drop(unsafe { CString::from_raw(pointer) });
     }
 }
 
@@ -141,113 +146,4 @@ pub unsafe extern "C" fn relayup_rs_check_file_feed(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use relayup_core::hash::sha256_tree;
-    use relayup_core::signature::KeyPair;
-    use std::fs;
-    use std::path::Path;
-
-    fn c(value: &str) -> CString {
-        CString::new(value).unwrap()
-    }
-
-    fn read(pointer: *mut c_char) -> serde_json::Value {
-        assert!(!pointer.is_null());
-        // SAFETY: pointers come from this library and are freed exactly once.
-        let text = unsafe { CStr::from_ptr(pointer) }
-            .to_str()
-            .unwrap()
-            .to_string();
-        unsafe { relayup_rs_free_string(pointer) };
-        serde_json::from_str(&text).unwrap()
-    }
-
-    #[test]
-    fn version_is_exported() {
-        let pointer = relayup_rs_version();
-        assert!(!pointer.is_null());
-        // SAFETY: the pointer came from this library and is freed exactly once.
-        let version = unsafe { CStr::from_ptr(pointer) }
-            .to_str()
-            .unwrap()
-            .to_string();
-        unsafe { relayup_rs_free_string(pointer) };
-        assert_eq!(version, env!("CARGO_PKG_VERSION"));
-    }
-
-    #[test]
-    fn missing_feed_returns_error_json() {
-        let root = tempfile::tempdir().unwrap();
-        let value = read(unsafe {
-            relayup_rs_check_file_feed(
-                c("/definitely/not/a/feed").as_ptr(),
-                c("demo").as_ptr(),
-                c("stable").as_ptr(),
-                c("1.0.0").as_ptr(),
-                1,
-                c(root.path().to_str().unwrap()).as_ptr(),
-                c("[\"key\"]").as_ptr(),
-            )
-        });
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["code"], "NotFound");
-    }
-
-    #[test]
-    fn file_feed_check_succeeds() {
-        let root = tempfile::tempdir().unwrap();
-        let feed = root.path().join("feed");
-        let payload = feed.join("payload");
-        fs::create_dir_all(&payload).unwrap();
-        fs::write(payload.join("version.txt"), b"2.0.0\n").unwrap();
-        let keys = KeyPair::generate();
-        write_sealed_manifest(&feed, &keys, &sha256_tree(&payload).unwrap());
-
-        let work = root.path().join("work");
-        let spec = format!("test-key={}", keys.public_key_base64());
-        let keys_json = serde_json::to_string(&vec![spec]).unwrap();
-        let value = read(unsafe {
-            relayup_rs_check_file_feed(
-                c(feed.to_str().unwrap()).as_ptr(),
-                c("demo").as_ptr(),
-                c("stable").as_ptr(),
-                c("1.0.0").as_ptr(),
-                1,
-                c(work.to_str().unwrap()).as_ptr(),
-                c(&keys_json).as_ptr(),
-            )
-        });
-        assert_eq!(value["ok"], true, "{value}");
-        assert_eq!(value["available"], true, "{value}");
-        assert_eq!(value["version"], "2.0.0");
-        assert_eq!(value["build"], 2);
-        assert!(value["update_id"].as_str().unwrap().len() == 64);
-    }
-
-    fn write_sealed_manifest(feed: &Path, keys: &KeyPair, tree_hash: &str) {
-        let manifest = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema": 1,
-            "product": "demo",
-            "version": "2.0.0",
-            "build": 2,
-            "channel": "stable",
-            "rollout": 100,
-            "artifact": {
-                "url": "payload",
-                "size": 0,
-                "sha256": tree_hash,
-                "install_mode": "tree"
-            }
-        }))
-        .unwrap();
-        // v3: manifest.json is the unified envelope sealing the payload.
-        let envelope = relayup_core::envelope::serialize_envelope(
-            &manifest,
-            &keys.sign_bytes(&manifest),
-            None,
-        )
-        .unwrap();
-        fs::write(feed.join("manifest.json"), format!("{envelope}\n")).unwrap();
-    }
-}
+mod tests;

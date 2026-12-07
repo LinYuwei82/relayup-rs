@@ -178,6 +178,37 @@ impl UpdateOptions {
             max_files: self.max_payload_files,
         }
     }
+
+    /// Trusted host policy used by embedders when preparing and launching a
+    /// handoff. Journal values never override these installation constraints.
+    pub fn apply_policy(&self) -> ApplyPolicy {
+        ApplyPolicy {
+            product: self.product.clone(),
+            install_root: self.install_root.clone(),
+            work_root: self.work_root.clone(),
+            relaunch_exe: self.relaunch_exe.clone(),
+            relaunch_args: self.relaunch_args.clone(),
+            preserved_paths: self.preserved_paths.clone(),
+            manifest_public_keys: self.manifest_public_keys.clone(),
+            health_timeout: self.health_timeout,
+            health_grace: std::time::Duration::from_secs(5),
+            keep_backups: if self.keep_backups < 0 {
+                u32::MAX
+            } else {
+                self.keep_backups as u32
+            },
+            max_payload_bytes: self.max_payload_bytes,
+            max_payload_files: self.max_payload_files,
+            require_platform_signature: self.require_platform_signature,
+            require_notarization: self.require_notarization,
+            notarized_cdhashes: PathBuf::new(),
+            require_signing_identity: self.require_signing_identity,
+            allow_untrusted_platform_signature: self.allow_untrusted_platform_signature,
+            relaunch_in_active_session: false,
+            #[cfg(windows)]
+            relaunch_token: std::ptr::null_mut(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -189,11 +220,14 @@ pub struct CheckedUpdate {
     pub current_build: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CheckResult {
     pub available: bool,
     pub reason: Option<String>,
     pub checked: Option<CheckedUpdate>,
+    /// Verified candidate metadata, retained when a channel/rollout/skip gate
+    /// makes the update unavailable. Product mismatch has no trusted candidate.
+    pub candidate: Option<CheckedUpdate>,
 }
 
 #[derive(Debug)]
@@ -240,6 +274,27 @@ impl UpdateManager {
         })
     }
 
+    pub fn from_options(
+        options: &UpdateOptions,
+        provider: Box<dyn UpdateProvider>,
+        keyring: Keyring,
+    ) -> Result<Self> {
+        let device_id = if options.device_id.is_empty() {
+            None
+        } else {
+            Some(options.device_id.clone())
+        };
+        Self::new(
+            options.product.clone(),
+            options.channel.clone(),
+            options.work_root.clone(),
+            provider,
+            keyring,
+            device_id,
+        )
+        .map(|manager| manager.with_state_file(options.state_file.clone()))
+    }
+
     pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.state_file = path.into();
         self
@@ -249,7 +304,7 @@ impl UpdateManager {
         UpdateState::from_u8(self.state.load(Ordering::SeqCst))
     }
 
-    fn current_token(&self) -> CancelToken {
+    pub fn current_token(&self) -> CancelToken {
         let mut slot = self
             .cancel
             .lock()
@@ -464,6 +519,7 @@ impl UpdateManager {
                     bundle.manifest.product, self.product
                 )),
                 checked: None,
+                candidate: None,
             });
         }
 
@@ -519,15 +575,25 @@ impl UpdateManager {
         }
         state::save_product_at(&self.state_file, &state, Some(&self.product))?;
 
+        let update_id =
+            journal::derive_update_id(&bundle.manifest.product, &bundle.raw, &bundle.signature);
+        let candidate = CheckedUpdate {
+            bundle,
+            update_id,
+            key_id,
+            current_version: current_version.to_string(),
+            current_build,
+        };
+        let manifest = &candidate.bundle.manifest;
         let newer = version::is_newer(
-            &bundle.manifest.version,
-            bundle.manifest.build,
+            &manifest.version,
+            manifest.build,
             current_version,
             current_build,
         );
         let older = version::is_older(
-            &bundle.manifest.version,
-            bundle.manifest.build,
+            &manifest.version,
+            manifest.build,
             current_version,
             current_build,
         );
@@ -537,23 +603,25 @@ impl UpdateManager {
                 reason: older.then(|| {
                     format!(
                         "online version {} build {} is older than local {current_version} build {current_build}; downgrade is disabled",
-                        bundle.manifest.version, bundle.manifest.build
+                        manifest.version, manifest.build
                     )
                 }),
                 checked: None,
+                candidate: Some(candidate.clone()),
             });
         }
         if !self.channel.is_empty()
-            && !bundle.manifest.channel.is_empty()
-            && bundle.manifest.channel != self.channel
+            && !manifest.channel.is_empty()
+            && manifest.channel != self.channel
         {
             return Ok(CheckResult {
                 available: false,
                 reason: Some(format!(
                     "manifest channel {} does not match {}",
-                    bundle.manifest.channel, self.channel
+                    manifest.channel, self.channel
                 )),
                 checked: None,
+                candidate: Some(candidate.clone()),
             });
         }
         let device_id = state
@@ -563,63 +631,60 @@ impl UpdateManager {
             .unwrap_or_default();
         if !state::rollout_hit(
             &device_id,
-            &bundle.manifest.version,
-            bundle.manifest.build,
-            bundle.manifest.rollout,
+            &manifest.version,
+            manifest.build,
+            manifest.rollout,
         ) {
             return Ok(CheckResult {
                 available: false,
                 reason: Some("device is outside the rollout bucket".to_string()),
                 checked: None,
+                candidate: Some(candidate.clone()),
             });
         }
         if let Some(reason) = minimum_os_mismatch(
-            bundle.manifest.minimum_os.as_deref(),
+            manifest.minimum_os.as_deref(),
             &crate::platform::os_version(),
         ) {
             return Ok(CheckResult {
                 available: false,
                 reason: Some(reason),
                 checked: None,
+                candidate: Some(candidate.clone()),
             });
         }
-        if !architecture_matches(&bundle.manifest) {
+        if !architecture_matches(manifest) {
             return Ok(CheckResult {
                 available: false,
                 reason: Some(format!(
                     "manifest architectures {:?} do not include {}",
-                    bundle.manifest.architectures,
+                    manifest.architectures,
                     std::env::consts::ARCH
                 )),
                 checked: None,
+                candidate: Some(candidate.clone()),
             });
         }
 
-        let update_id =
-            journal::derive_update_id(&bundle.manifest.product, &bundle.raw, &bundle.signature);
         let skipped = state
             .products
             .get(&self.product)
             .map(|product| product.skipped_build)
             .unwrap_or(0);
-        if skipped > 0 && bundle.manifest.build == skipped {
+        if skipped > 0 && manifest.build == skipped {
             return Ok(CheckResult {
                 available: false,
                 reason: Some(format!("build {skipped} was skipped by the user")),
                 checked: None,
+                candidate: Some(candidate.clone()),
             });
         }
 
         Ok(CheckResult {
             available: true,
             reason: None,
-            checked: Some(CheckedUpdate {
-                bundle,
-                update_id,
-                key_id,
-                current_version: current_version.to_string(),
-                current_build,
-            }),
+            checked: Some(candidate.clone()),
+            candidate: Some(candidate),
         })
     }
 
