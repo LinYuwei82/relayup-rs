@@ -874,6 +874,26 @@ impl UpdateManager {
             &state::random_id(),
         );
         journal.preserved_paths = preserved_paths;
+        if manifest.artifact.install_mode == InstallMode::File {
+            let relative = staged
+                .payload
+                .strip_prefix(&staged.staging_root)
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::InvalidState,
+                        "handoff",
+                        "staged file payload is outside its trusted staging root",
+                    )
+                })?;
+            let relative = relative.to_str().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidState,
+                    "handoff",
+                    "staged payload path is not valid UTF-8",
+                )
+            })?;
+            journal.payload_name = relative.replace(std::path::MAIN_SEPARATOR, "/");
+        }
         let journal_path = journal::journal_path(&self.work_root, &update_id);
         journal::write(&journal, &journal_path)?;
         *self

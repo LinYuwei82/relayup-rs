@@ -273,11 +273,11 @@ pub fn read_tail(path: &Path, max_bytes: u64) -> String {
     }
 }
 
-/// Best-effort recording of a failed handoff. Leaves the journal untouched
-/// once it reached a terminal state.
+/// Best-effort recording of a failed handoff. Committed journals are final;
+/// rolled-back journals can still carry the diagnostics of the failed attempt.
 pub fn record_updater_failure(path: &Path, failure: &UpdaterFailure) -> Result<()> {
     let mut journal = read(path)?;
-    if journal.state.is_terminal() {
+    if journal.state == JournalState::Committed {
         return Ok(());
     }
     journal.updater_failure = Some(failure.clone());

@@ -29,6 +29,9 @@ struct Cli {
     health_mode: HealthMode,
     #[arg(long, default_value_t = 2_000)]
     sleep_ms: u64,
+    /// Test-only delay before the first health report.
+    #[arg(long, default_value_t = 0)]
+    ready_delay_ms: u64,
     /// Optional marker file written outside the install tree.
     #[arg(long)]
     marker: Option<PathBuf>,
@@ -89,6 +92,12 @@ fn run() -> Result<()> {
         )?;
     }
 
+    // Test-only deterministic window for killing a supervisor before the
+    // first health report. Unset in normal demo invocations.
+    if cli.ready_delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(cli.ready_delay_ms));
+    }
+
     // C++ applications report their real running build. Tests may keep an
     // arbitrary `--build` marker to prove argument forwarding, so they pass
     // the signed target explicitly through this test-only option.
@@ -99,6 +108,9 @@ fn run() -> Result<()> {
             let reported = health::report_ready(health_build)?;
             if !reported {
                 println!("no health handoff active");
+            }
+            if cli.sleep_ms > 0 {
+                std::thread::sleep(Duration::from_millis(cli.sleep_ms));
             }
         }
         HealthMode::Failure => {

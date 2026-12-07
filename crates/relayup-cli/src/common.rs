@@ -199,7 +199,12 @@ pub fn wait_for_terminal_journal(
         match journal::read(path) {
             Ok(journal) => {
                 last_state = journal.state;
-                if journal.state.is_terminal() {
+                if journal.state.is_terminal() && updater.is_none() {
+                    if journal.state == JournalState::RolledBack
+                        && journal.updater_failure.is_some()
+                    {
+                        return Err(failed_journal(path, journal, stderr_log, None));
+                    }
                     return Ok(journal);
                 }
             }
@@ -213,10 +218,21 @@ pub fn wait_for_terminal_journal(
                     // before declaring the handoff dead.
                     std::thread::sleep(Duration::from_millis(200));
                     if let Ok(journal) = journal::read(path) {
-                        if journal.state.is_terminal() {
+                        last_state = journal.state;
+                        if status.success() && journal.state.is_terminal() {
                             return Ok(journal);
                         }
-                        last_state = journal.state;
+                        if status.success() && journal.state == JournalState::RollbackPending {
+                            return Err(failed_handoff(
+                                path,
+                                stderr_log,
+                                last_state,
+                                status.code(),
+                            ));
+                        }
+                        if journal.state == JournalState::RolledBack {
+                            return Err(failed_journal(path, journal, stderr_log, status.code()));
+                        }
                     }
                     return Err(failed_handoff(path, stderr_log, last_state, status.code()));
                 }
@@ -239,6 +255,37 @@ pub fn wait_for_terminal_journal(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn failed_journal(
+    path: &Path,
+    journal: Journal,
+    stderr_log: Option<&Path>,
+    exit_code: Option<i32>,
+) -> Error {
+    let failure = journal
+        .updater_failure
+        .unwrap_or_else(|| journal::UpdaterFailure {
+            exit_code,
+            stderr_tail: stderr_log
+                .map(|log| journal::read_tail(log, journal::STDERR_TAIL_BYTES))
+                .unwrap_or_default(),
+            log_path: stderr_log
+                .map(|log| log.display().to_string())
+                .unwrap_or_default(),
+        });
+    if let Err(error) = journal::record_updater_failure(path, &failure) {
+        eprintln!("relayup: failed to record updater failure: {error}");
+    }
+    Error::new(
+        ErrorCode::Internal,
+        "wait",
+        format!(
+            "update rolled back (last: {}); {}",
+            journal.state.as_str(),
+            failure.summary()
+        ),
+    )
 }
 
 /// Records the bounded stderr tail and exit code in the journal, then builds

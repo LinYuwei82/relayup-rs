@@ -271,6 +271,17 @@ impl Fixture {
     }
 
     fn update_command(&self, work: &Path, old_version: &str, old_build: u64) -> Command {
+        self.update_command_with_health(work, old_version, old_build, 3000, 5000)
+    }
+
+    fn update_command_with_health(
+        &self,
+        work: &Path,
+        old_version: &str,
+        old_build: u64,
+        health_timeout_ms: u64,
+        health_grace_ms: u64,
+    ) -> Command {
         let mut command = Command::new(relayup());
         command
             .arg("update")
@@ -283,8 +294,8 @@ impl Fixture {
             .args(["--install-root", self.install.to_str().unwrap()])
             .args(["--relaunch-exe", "demo-app"])
             .args(["--updater", updater().to_str().unwrap()])
-            .args(["--health-timeout-ms", "3000"])
-            .args(["--health-grace-ms", "5000"]);
+            .args(["--health-timeout-ms", &health_timeout_ms.to_string()])
+            .args(["--health-grace-ms", &health_grace_ms.to_string()]);
         command
     }
 
@@ -861,7 +872,7 @@ fn health_timeout_waits_then_rolls_back() {
         .args(["--health-timeout-ms", "500"])
         .args(["--health-grace-ms", "5000"])
         .args(["--wait", "--wait-timeout-ms", "20000"]);
-    push_relaunch_args(&mut command, "timeout", 1500, &fixture.marker);
+    push_relaunch_args(&mut command, "timeout", 200, &fixture.marker);
     let output = run_ok(&mut command);
     assert!(output.status.success());
 
@@ -963,6 +974,120 @@ fn real_process_termination_between_renames_recovers() {
     relayup_core::fsutil::remove_any(&tx).unwrap();
 }
 
+#[test]
+fn supervisor_crash_reconnects_existing_new_child_without_relaunching_it() {
+    let fixture = Fixture::new();
+    fixture.install_app("1.0.0");
+    fixture.publish("2.0.0", 2);
+
+    let mut cli = {
+        let mut command =
+            fixture.update_command_with_health(&fixture.work, "1.0.0", 1, 30_000, 1_000);
+        push_relaunch_args(&mut command, "ready", 15_000, &fixture.marker);
+        command
+            .args(["--relaunch-arg", "--ready-delay-ms"])
+            .args(["--relaunch-arg", "10000"]);
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let receipt = {
+        use std::io::BufRead;
+        let stdout = cli.stdout.take().unwrap();
+        let reader = std::io::BufReader::new(stdout);
+        let mut receipt = None;
+        for line in reader.lines() {
+            let line = line.unwrap();
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if value.get("updater_pid").is_some() {
+                    receipt = Some(value);
+                    break;
+                }
+            }
+        }
+        receipt.expect("hand-off receipt with updater_pid")
+    };
+    let updater_pid = receipt["updater_pid"].as_u64().unwrap() as u32;
+    let updater_log = PathBuf::from(receipt["updater_log"].as_str().unwrap());
+    let handoff_path = PathBuf::from(receipt["journal"].as_str().unwrap());
+    let handoff = journal::read(&handoff_path).unwrap();
+    let journal_path = fixture
+        .work
+        .join(format!(
+            ".relayup-rs-demo-{}-{}",
+            handoff.update_id, handoff.health_nonce
+        ))
+        .join("journal")
+        .join("journal.json");
+    let mirror_deadline = Instant::now() + Duration::from_secs(10);
+    while !journal_path.is_file() && Instant::now() < mirror_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        journal_path.is_file(),
+        "mirror missing: {}",
+        journal_path.display()
+    );
+
+    wait_for_file(&fixture.launches, Duration::from_secs(10));
+
+    // The CLI starts and monitors the detached updater. Kill that updater, not
+    // the child, so the handoff remains in health_wait and the demo stays alive.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let app_pid = loop {
+        let latest = journal::read(&journal_path).unwrap();
+        if latest.child_pid != 0 && latest.state == JournalState::HealthWait {
+            break latest.child_pid as u32;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "journal did not reach health_wait: {latest:?}\nchild_alive={}\nupdater_log={}",
+                process::is_alive(latest.child_pid as u32),
+                fs::read_to_string(&updater_log).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    process::terminate(updater_pid).unwrap();
+    wait_for_process_exit(updater_pid);
+
+    let output = {
+        let mut recover = Command::new(relayup());
+        recover
+            .arg("recover")
+            .args(["--journal", journal_path.to_str().unwrap()])
+            .args(["--product", "demo"])
+            .args(["--work-root", fixture.work.to_str().unwrap()])
+            .args(["--public-key", &fixture.spec])
+            .args(["--install-root", fixture.install.to_str().unwrap()])
+            .args(["--relaunch-exe", "demo-app"])
+            .args(["--health-timeout-ms", "10000"])
+            .args(["--health-grace-ms", "5000"]);
+        push_relaunch_args(&mut recover, "ready", 0, &fixture.marker);
+        recover.output().unwrap()
+    };
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.launch_records().len(), 1);
+    assert_eq!(
+        journal::read(&journal_path).unwrap().state,
+        JournalState::Committed
+    );
+    let recovered = journal::read(&journal_path).unwrap();
+    assert_eq!(recovered.child_pid, u64::from(app_pid));
+    assert!(!recovered.child_start_id.is_empty());
+    assert_eq!(recovered.recovery_count, 2);
+    assert_eq!(fixture.installed_version(), "2.0.0");
+    let _ = cli.kill();
+    let _ = cli.wait();
+}
+
 /// Holding the installed executable open without sharing must surface a
 /// FileLocked failure, leave the install usable, and allow recovery plus a
 /// retry once the handle is released.
@@ -1002,15 +1127,20 @@ fn locked_install_entity_fails_and_recovers_without_corruption() {
     );
 
     let output = fixture.update("1.0.0", 1, "ready", 0, true, None);
-    assert!(!output.status.success());
+    assert!(
+        !output.status.success(),
+        "unexpected success: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("did not reach a terminal state"),
+        stderr.contains("failed to move install entity to old"),
         "{stderr}"
     );
 
     let journal = fixture.journal();
-    assert_eq!(journal.state, JournalState::Applying);
+    assert_eq!(journal.state, JournalState::RolledBack);
     let failure = journal.updater_failure.expect("updater failure recorded");
     assert!(
         failure

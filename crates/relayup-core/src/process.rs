@@ -672,6 +672,16 @@ pub fn is_alive(pid: u32) -> bool {
 /// Best-effort process start identity used to detect PID reuse. Linux reads
 /// `/proc/<pid>/stat`, macOS uses `ps -o lstart`, Windows uses the process
 /// creation time from `GetProcessTimes`.
+/// C++ `process_matches`: an absent pid/start id can never prove that the
+/// recorded process is still the same instance.
+pub fn matches_start_id(pid: u32, expected_start_id: &str) -> bool {
+    if pid == 0 || expected_start_id.is_empty() {
+        return false;
+    }
+    let actual = start_id(pid);
+    !actual.is_empty() && actual == expected_start_id
+}
+
 pub fn start_id(pid: u32) -> String {
     #[cfg(target_os = "linux")]
     {
